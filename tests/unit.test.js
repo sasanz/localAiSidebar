@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { renderMarkdown, escapeHtml, loadModels, normalizeBaseUrl } = require("../sidebar/sidebar.js");
+const { renderMarkdown, escapeHtml, loadModels, normalizeBaseUrl, buildQuickActionPrompt } = require("../sidebar/sidebar.js");
 const { classifyFile, extractTextFromDocxXml, buildUserMessagePayload, parseAttachment } = require("../sidebar/file-parser.js");
 const { isRestricted, fetchAvailableModels } = require("../background/service-worker.js");
 
@@ -457,4 +457,193 @@ test("service worker handles page context and ai-stream chat errors with context
     delete globalThis.chrome;
     delete globalThis.fetch;
   }
+});
+
+// ---------------------------------------------------------------------------
+// Cycle 2/3: Outlook Web thread extraction, reply insertion, quick actions
+// ---------------------------------------------------------------------------
+
+function loadExtractorModule() {
+  const extractorPath = require.resolve("../content/extractor.js");
+  delete require.cache[extractorPath];
+  let listener = null;
+  globalThis.chrome = {
+    runtime: { onMessage: { addListener: (fn) => { listener = fn; } } }
+  };
+  const mod = require("../content/extractor.js");
+  return { mod, listener };
+}
+
+function unloadExtractorModule() {
+  delete require.cache[require.resolve("../content/extractor.js")];
+  delete globalThis.chrome;
+  delete globalThis.window;
+  delete globalThis.document;
+}
+
+function makeOutlookBodyEl(headerText, bodyText) {
+  const container = { innerText: `${headerText}\n${bodyText}` };
+  return {
+    innerText: bodyText,
+    parentElement: container,
+    closest: () => container
+  };
+}
+
+test("extractOutlookThread reads subject and both expanded message bodies as isOutlook", () => {
+  try {
+    const bodies = [
+      makeOutlookBodyEl("Alice Chen\nTue, Nov 24, 9:14 AM", "Hi team, please review the Q4 budget."),
+      makeOutlookBodyEl("Bob Patel\nTue, Nov 24, 10:02 AM", "Looks good. I will confirm Tuesday.")
+    ];
+    const mainEl = {
+      querySelector(sel) {
+        return sel.includes("h1") ? { innerText: "Quarterly Budget Review" } : null;
+      },
+      querySelectorAll(sel) {
+        return sel.includes("Message body") ? bodies : [];
+      }
+    };
+
+    globalThis.window = {
+      location: { hostname: "outlook.office.com", href: "https://outlook.office.com/mail/id/1" }
+    };
+    globalThis.document = {
+      title: "Quarterly Budget Review - Outlook",
+      querySelector: (sel) => (sel === '[role="main"]' ? mainEl : null)
+    };
+
+    const { mod } = loadExtractorModule();
+    const thread = mod.extractOutlookThread();
+
+    assert.ok(thread, "thread payload should be returned");
+    assert.equal(thread.isOutlook, true);
+    assert.equal(thread.title, "Quarterly Budget Review");
+    assert.equal(thread.url, "https://outlook.office.com/mail/id/1");
+    assert.match(
+      thread.text,
+      /^Outlook Email Thread\nSubject: Quarterly Budget Review\n\n--- Message 1 ---/
+    );
+    assert.match(thread.text, /--- Message 2 ---/);
+    assert.match(thread.text, /Alice Chen \| Tue, Nov 24, 9:14 AM/);
+    assert.match(thread.text, /Hi team, please review the Q4 budget\./);
+    assert.match(thread.text, /Bob Patel \| Tue, Nov 24, 10:02 AM/);
+    assert.match(thread.text, /Looks good\. I will confirm Tuesday\./);
+  } finally {
+    unloadExtractorModule();
+  }
+});
+
+test("extractOutlookThread falls back to generic extraction when no message body is expanded", () => {
+  try {
+    const mainEl = {
+      querySelector: () => null,
+      querySelectorAll: () => []
+    };
+
+    globalThis.window = {
+      location: { hostname: "outlook.office.com", href: "https://outlook.office.com/mail/id/2" }
+    };
+    globalThis.document = {
+      title: "Inbox - Outlook",
+      querySelector: (sel) => (sel === '[role="main"]' ? mainEl : null),
+      body: {
+        cloneNode: () => ({
+          innerText: "  Inbox   Two unread messages  ",
+          querySelectorAll: () => ({ forEach: () => {} })
+        })
+      }
+    };
+
+    const { mod, listener } = loadExtractorModule();
+    assert.equal(mod.extractOutlookThread(), null);
+
+    const responses = [];
+    const returned = listener({ type: "EXTRACT_TEXT" }, {}, (r) => responses.push(r));
+    assert.equal(returned, true);
+    assert.equal(responses.length, 1);
+    assert.equal(responses[0].isOutlook, undefined);
+    assert.deepEqual(responses[0], {
+      title: "Inbox - Outlook",
+      url: "https://outlook.office.com/mail/id/2",
+      text: "Inbox Two unread messages"
+    });
+  } finally {
+    unloadExtractorModule();
+  }
+});
+
+test("insertReplyIntoCompose writes safe paragraph nodes and reports a missing compose box", () => {
+  try {
+    const created = [];
+    const editor = {
+      firstChild: null,
+      focused: false,
+      appended: null,
+      events: [],
+      focus() { this.focused = true; },
+      removeChild() {},
+      appendChild(node) { this.appended = node; },
+      dispatchEvent(ev) { this.events.push(ev); return true; }
+    };
+
+    globalThis.window = { location: { href: "https://outlook.office.com/mail/id/3" } };
+    globalThis.document = {
+      title: "Re: Budget - Outlook",
+      querySelector: (sel) => (String(sel).includes("Message body") ? editor : null),
+      createElement: (tag) => {
+        const el = {
+          tagName: String(tag).toUpperCase(),
+          textContent: "",
+          children: [],
+          appendChild(child) { this.children.push(child); }
+        };
+        created.push(el);
+        return el;
+      },
+      createDocumentFragment: () => ({
+        children: [],
+        appendChild(child) { this.children.push(child); }
+      })
+    };
+
+    const { mod } = loadExtractorModule();
+    const result = mod.insertReplyIntoCompose("Hi team,\n\nConfirm Tuesday?");
+
+    assert.deepEqual(result, { ok: true });
+    assert.equal(editor.focused, true);
+    assert.ok(editor.appended, "paragraph fragment should be appended");
+    assert.equal(editor.appended.children.length, 3);
+    assert.equal(editor.appended.children[0].tagName, "P");
+    assert.equal(editor.appended.children[0].textContent, "Hi team,");
+    assert.equal(editor.appended.children[1].children[0].tagName, "BR");
+    assert.equal(editor.appended.children[2].textContent, "Confirm Tuesday?");
+    assert.equal(editor.events.length, 1);
+    assert.equal(editor.events[0].type, "input");
+    assert.equal(editor.events[0].bubbles, true);
+
+    // No editor open anymore
+    globalThis.document.querySelector = () => null;
+    const missing = mod.insertReplyIntoCompose("Reply body");
+    assert.equal(missing.ok, false);
+    assert.match(missing.error, /No open Outlook reply box found/);
+  } finally {
+    unloadExtractorModule();
+  }
+});
+
+test("buildQuickActionPrompt includes optional guidance for summarize and draft reply", () => {
+  const summarize = buildQuickActionPrompt("summarize", "focus on the budget numbers");
+  assert.match(summarize, /Summarize the provided email thread or webpage/);
+  assert.match(summarize, /key points and a short list of action items/);
+  assert.match(summarize, /focus on the budget numbers/);
+
+  const withoutGuidance = buildQuickActionPrompt("summarize", "");
+  assert.equal(withoutGuidance.includes("Additional guidance"), false);
+
+  const draft = buildQuickActionPrompt("draft-reply", "confirm Tuesday");
+  assert.match(draft, /Draft a clear, ready-to-send reply to the latest message/);
+  assert.match(draft, /ONLY the email body text/);
+  assert.match(draft, /confirm Tuesday/);
+  assert.equal(draft.includes("Additional guidance from the user: confirm Tuesday"), true);
 });

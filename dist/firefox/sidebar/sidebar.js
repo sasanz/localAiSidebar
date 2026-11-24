@@ -12,6 +12,8 @@ const stopBtn = globalThis.document?.getElementById("stop-btn");
 const attachBtn = globalThis.document?.getElementById("attach-btn");
 const fileInput = globalThis.document?.getElementById("file-input");
 const attachmentList = globalThis.document?.getElementById("attachment-list");
+const summarizeBtn = globalThis.document?.getElementById("btn-summarize");
+const draftReplyBtn = globalThis.document?.getElementById("btn-draft-reply");
 
 let conversationHistory = [];
 let pendingAttachments = [];
@@ -248,6 +250,7 @@ async function sendMessage(overrideText) {
     } else if (msg.type === "DONE") {
       if (assistantText) {
         conversationHistory.push({ role: "assistant", content: assistantText });
+        addMessageActions(assistantBubble, assistantText);
       }
       activePort = null;
       setStreamingState(false);
@@ -277,6 +280,146 @@ async function sendMessage(overrideText) {
     modelOverride: modelSelect?.value || ""
   });
 }
+
+function buildQuickActionPrompt(kind, guidance) {
+  const extra = guidance ? `\n\nAdditional guidance from the user: ${guidance}` : "";
+
+  if (kind === "summarize") {
+    return (
+      "Summarize the provided email thread or webpage into concise key points and a short list of action items." +
+      " If an email thread is provided, focus on the current conversation and the latest message." +
+      extra
+    );
+  }
+
+  return (
+    "Draft a clear, ready-to-send reply to the latest message in the email thread." +
+    " Use the provided email thread as context." +
+    " Output ONLY the email body text, with no preamble, no subject line, and no markdown wrappers or code fences." +
+    extra
+  );
+}
+
+async function triggerQuickAction(kind) {
+  if (activePort) return;
+
+  // Always include the active Outlook thread or webpage as context.
+  if (includePageToggle) {
+    includePageToggle.checked = true;
+    includePageToggle.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  const guidance = (userInput?.value || "").trim();
+  if (userInput) {
+    userInput.value = "";
+    userInput.style.height = "auto";
+  }
+
+  // Await extraction so the very first prompt includes the Outlook thread/webpage.
+  if (includePageToggle?.checked && !currentPageContext) {
+    await refreshPageContext();
+  }
+
+  await sendMessage(buildQuickActionPrompt(kind, guidance));
+}
+
+function showActionNote(noteEl, message, timeoutMs) {
+  if (!noteEl) return;
+  noteEl.textContent = message;
+  if (message && timeoutMs) {
+    setTimeout(() => {
+      if (noteEl.textContent === message) noteEl.textContent = "";
+    }, timeoutMs);
+  }
+}
+
+function addMessageActions(bubble, rawText) {
+  if (!bubble || !rawText || !globalThis.document?.createElement) return;
+  if (bubble.querySelector?.(".msg-actions")) return;
+
+  const actions = document.createElement("div");
+  actions.className = "msg-actions";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "msg-action-btn";
+  copyBtn.textContent = "Copy";
+
+  const insertBtn = document.createElement("button");
+  insertBtn.type = "button";
+  insertBtn.className = "msg-action-btn";
+  insertBtn.textContent = "Insert into Outlook";
+
+  const note = document.createElement("span");
+  note.className = "msg-action-note";
+
+  copyBtn.addEventListener("click", async () => {
+    try {
+      if (!globalThis.navigator?.clipboard?.writeText) throw new Error("Clipboard unavailable");
+      await globalThis.navigator.clipboard.writeText(rawText);
+      copyBtn.textContent = "Copied!";
+      copyBtn.classList.add("is-success");
+      setTimeout(() => {
+        copyBtn.textContent = "Copy";
+        copyBtn.classList.remove("is-success");
+      }, 1500);
+    } catch (err) {
+      showActionNote(note, "Copy failed. Select the text manually.", 2500);
+    }
+  });
+
+  insertBtn.addEventListener("click", async () => {
+    const extApi = globalThis.browser || globalThis.chrome;
+    if (!extApi?.tabs?.query || !extApi?.tabs?.sendMessage) {
+      showActionNote(note, "Tab messaging unavailable in this browser.", 3000);
+      return;
+    }
+
+    insertBtn.disabled = true;
+    showActionNote(note, "", 0);
+
+    try {
+      const tabs = await extApi.tabs.query({ active: true, currentWindow: true });
+      const tab = Array.isArray(tabs) ? tabs[0] : null;
+      if (!tab?.id) {
+        showActionNote(note, "No active tab found.", 3000);
+        return;
+      }
+
+      const res = await extApi.tabs.sendMessage(tab.id, { action: "INSERT_REPLY", text: rawText });
+      if (res?.ok) {
+        insertBtn.textContent = "Inserted!";
+        insertBtn.classList.add("is-success");
+        setTimeout(() => {
+          insertBtn.textContent = "Insert into Outlook";
+          insertBtn.classList.remove("is-success");
+        }, 1500);
+      } else {
+        showActionNote(
+          note,
+          res?.error || "No open Outlook reply box found. Click Reply in Outlook first.",
+          4000
+        );
+      }
+    } catch (err) {
+      showActionNote(
+        note,
+        err?.message || "No open Outlook reply box found. Click Reply in Outlook first.",
+        4000
+      );
+    } finally {
+      insertBtn.disabled = false;
+    }
+  });
+
+  actions.appendChild(copyBtn);
+  actions.appendChild(insertBtn);
+  actions.appendChild(note);
+  bubble.appendChild(actions);
+}
+
+summarizeBtn?.addEventListener("click", () => triggerQuickAction("summarize"));
+draftReplyBtn?.addEventListener("click", () => triggerQuickAction("draft-reply"));
 
 attachBtn?.addEventListener("click", () => fileInput?.click());
 
@@ -344,7 +487,14 @@ globalThis.document?.addEventListener("DOMContentLoaded", () => {
 });
 
 if (typeof module !== "undefined") {
-  module.exports = { renderMarkdown, escapeHtml, loadModels, normalizeBaseUrl };
+  module.exports = {
+    renderMarkdown,
+    escapeHtml,
+    loadModels,
+    normalizeBaseUrl,
+    buildQuickActionPrompt,
+    addMessageActions,
+  };
 }
 
 // Reload models automatically when baseUrl changes in storage or after service worker wake-up
