@@ -445,7 +445,10 @@ test("service worker handles page context and ai-stream chat errors with context
       pageContext: { title: "T", url: "https://a.com", text: "1234567890" }
     });
 
-    assert.deepEqual(posted, [{ type: "ERROR", error: "HTTP 500: Server failure" }]);
+    // Expect both MODEL and ERROR messages when there's a chat error
+    assert.equal(posted.length, 2);
+    assert.deepEqual(posted[0], { type: "MODEL", model: "test-model" });
+    assert.deepEqual(posted[1], { type: "ERROR", error: "HTTP 500: Server failure" });
     assert.equal(fetchBody.messages[0].role, "system");
     assert.equal(fetchBody.messages[0].content.includes("Content:\n12345"), true);
     assert.equal(fetchBody.messages[0].content.includes("1234567890"), false);

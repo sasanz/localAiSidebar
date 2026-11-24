@@ -146,6 +146,9 @@ async function loadModels() {
     const selectEl = globalThis.document?.getElementById("model-select");
     if (!selectEl) return models;
     while (selectEl.options.length > 1) selectEl.remove(1);
+    if (selectEl.options[0]) {
+      selectEl.options[0].textContent = models.length > 0 ? `Auto (${models[0]})` : "Auto Model";
+    }
     models.forEach((id) => {
       const opt = globalThis.document.createElement("option");
       opt.value = id;
@@ -254,6 +257,11 @@ async function sendMessage(overrideText) {
       activePort = null;
       setStreamingState(false);
       port.disconnect();
+    } else if (msg.type === "MODEL" && msg.model) {
+      const selectEl = globalThis.document?.getElementById("model-select");
+      if (selectEl?.options?.[0]) {
+        selectEl.options[0].textContent = `Auto (${msg.model})`;
+      }
     }
   });
 

@@ -111,6 +111,7 @@ extApi?.runtime.onConnect.addListener((port) => {
         port.postMessage({ type: "ERROR", error: "No model loaded in LM Studio / Ollama." });
         return;
       }
+      port.postMessage({ type: "MODEL", model });
 
       let systemContent = settings.systemPrompt || DEFAULT_SETTINGS.systemPrompt;
       if (msg.pageContext?.text) {
@@ -155,6 +156,10 @@ extApi?.runtime.onConnect.addListener((port) => {
           }
           try {
             const json = JSON.parse(payload);
+            if (typeof json.model === "string" && json.model && json.model !== model) {
+              model = json.model;
+              port.postMessage({ type: "MODEL", model });
+            }
             const delta = json.choices?.[0]?.delta || {};
             if (delta.reasoning_content || delta.reasoning) {
               port.postMessage({ type: "THINKING" });
