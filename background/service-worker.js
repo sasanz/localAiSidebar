@@ -62,9 +62,10 @@ function normalizeModelEntry(entry) {
     const id = entry.trim();
     return id ? { id, name: id } : null;
   }
-  const id = String(entry.id || entry.model || entry.name || "").trim();
+  // Canonical id first; Open WebUI may nest id/name under info.
+  const id = String(entry.id || entry.info?.id || entry.model || entry.name || entry.info?.name || "").trim();
   if (!id) return null;
-  const name = String(entry.name || id).trim() || id;
+  const name = String(entry.name || entry.info?.name || id).trim() || id;
   return { id, name };
 }
 
@@ -72,12 +73,40 @@ function normalizeModelEntry(entry) {
 function getModelId(entry) {
   if (entry == null) return "";
   if (typeof entry === "string") return entry.trim();
-  return String(entry.id || entry.model || entry.name || "").trim();
+  return String(entry.id || entry.info?.id || entry.model || entry.name || entry.info?.name || "").trim();
 }
 
-// Keep strings for simple models, but expose { id, name } when a display name differs.
-// Keep raw model metadata (e.g. Open WebUI workspace knowledge) keyed by model id.
+// Cache model metadata by canonical id so we can resolve stale names/ids and
+// forward Open WebUI workspace knowledge.
 const modelCatalog = new Map();
+
+function cacheModelMetadata(entry) {
+  const model = normalizeModelEntry(entry);
+  if (!model) return null;
+  modelCatalog.set(model.id, {
+    id: model.id,
+    name: model.name,
+    knowledge: extractKnowledge(entry)
+  });
+  return model;
+}
+
+function resolveModelId(rawValue) {
+  const raw = String(rawValue == null ? "" : rawValue).trim();
+  if (!raw) return "";
+
+  if (modelCatalog.has(raw)) return raw;
+
+  // Resolve stale display names (or legacy aliases) to a canonical id.
+  for (const item of modelCatalog.values()) {
+    if (item?.name === raw) return item.id;
+  }
+  for (const item of modelCatalog.values()) {
+    if (item?.id && item.id.toLowerCase() === raw.toLowerCase()) return item.id;
+    if (item?.name && item.name.toLowerCase() === raw.toLowerCase()) return item.id;
+  }
+  return raw;
+}
 
 function extractKnowledge(entry) {
   if (!entry || typeof entry !== "object") return null;
@@ -105,10 +134,8 @@ async function fetchAvailableModels(customBaseUrl, customApiKey) {
 
   const formatted = [];
   for (const entry of list) {
-    const model = normalizeModelEntry(entry);
+    const model = cacheModelMetadata(entry);
     if (!model) continue;
-    // Preserve knowledge collections for workspace models; null for normal models.
-    modelCatalog.set(model.id, extractKnowledge(entry));
     formatted.push(model.name !== model.id ? model : model.id);
   }
   return formatted;
@@ -166,11 +193,24 @@ extApi?.runtime.onConnect.addListener((port) => {
       const settings = await getSettings();
       const baseUrl = normalizeBaseUrl(settings.baseUrl);
 
-      let model = getModelId(msg.modelOverride) || getModelId(settings.model);
-      if (!model) {
-        const models = await fetchAvailableModels(baseUrl);
-        model = getModelId(models[0]);
+      let requestedModel =
+        getModelId(msg.modelOverride) ||
+        getModelId(settings.defaultModel) ||
+        getModelId(settings.model);
+      let models = [];
+      let model = resolveModelId(requestedModel);
+
+      // Refresh catalog when we need to resolve a stale name/id or auto-select.
+      if (!model || !modelCatalog.has(model)) {
+        try {
+          models = await fetchAvailableModels(baseUrl);
+        } catch (error) {
+          models = [];
+        }
+        model = resolveModelId(requestedModel);
+        if (!model) model = getModelId(models[0]);
       }
+
       if (!model) {
         port.postMessage({ type: "ERROR", error: "No model loaded in LM Studio / Ollama." });
         return;
@@ -186,7 +226,7 @@ extApi?.runtime.onConnect.addListener((port) => {
       const fullMessages = [{ role: "system", content: systemContent }, ...(msg.messages || [])];
 
       // Open WebUI workspace models declare knowledge; forward it as `files`.
-      if (!modelCatalog.has(model) && settings.provider === "openwebui") {
+      if (!modelCatalog.has(model)) {
         try {
           await fetchAvailableModels(baseUrl);
         } catch (error) {
@@ -195,8 +235,9 @@ extApi?.runtime.onConnect.addListener((port) => {
       }
 
       const requestBody = { model, messages: fullMessages, stream: true };
-      const knowledge = modelCatalog.get(model);
-      if (Array.isArray(knowledge) && knowledge.length > 0) {
+      const meta = modelCatalog.get(model);
+      const knowledge = Array.isArray(meta?.knowledge) ? meta.knowledge : null;
+      if (knowledge && knowledge.length > 0) {
         requestBody.files = knowledge;
       }
 
@@ -209,7 +250,7 @@ extApi?.runtime.onConnect.addListener((port) => {
 
       if (!response.ok) {
         const errText = await response.text();
-        port.postMessage({ type: "ERROR", error: `HTTP ${response.status}: ${errText}` });
+        port.postMessage({ type: "ERROR", error: `HTTP ${response.status}: ${errText} (model: "${model}")` });
         return;
       }
 

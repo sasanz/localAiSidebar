@@ -449,7 +449,9 @@ test("service worker handles page context and ai-stream chat errors with context
     // Expect both MODEL and ERROR messages when there's a chat error
     assert.equal(posted.length, 2);
     assert.deepEqual(posted[0], { type: "MODEL", model: "test-model" });
-    assert.deepEqual(posted[1], { type: "ERROR", error: "HTTP 500: Server failure" });
+    assert.equal(posted[1].type, "ERROR");
+    assert.match(posted[1].error, /HTTP 500: Server failure/);
+    assert.match(posted[1].error, /\(model: "test-model"\)/);
     assert.equal(fetchBody.messages[0].role, "system");
     assert.equal(fetchBody.messages[0].content.includes("Content:\n12345"), true);
     assert.equal(fetchBody.messages[0].content.includes("1234567890"), false);
@@ -1068,5 +1070,270 @@ test("Open WebUI workspace knowledge is forwarded as files while plain models om
     delete require.cache[swPath];
     delete globalThis.chrome;
     delete globalThis.fetch;
+  }
+});
+test("sidebar provider profile resolution and switching use saved provider profiles", async () => {
+  const { getProviderProfile, switchProvider, PROVIDER_DEFAULTS } = require("../sidebar/sidebar.js");
+
+  const stored = {
+    provider: "lmstudio",
+    baseUrl: "http://localhost:1234/v1",
+    apiKey: "",
+    model: "lm-local",
+    providers: {
+      openwebui: { baseUrl: "http://localhost:3000/api", apiKey: "sk-ui", defaultModel: "workspace-model" }
+    }
+  };
+
+  assert.deepEqual(getProviderProfile(stored, "openwebui"), {
+    baseUrl: "http://localhost:3000/api",
+    apiKey: "sk-ui",
+    defaultModel: "workspace-model"
+  });
+  assert.deepEqual(getProviderProfile(stored, "ollama"), PROVIDER_DEFAULTS.ollama);
+  // Legacy active provider with no saved profile uses top-level values.
+  assert.deepEqual(getProviderProfile(stored, "lmstudio"), {
+    baseUrl: "http://localhost:1234/v1",
+    apiKey: "",
+    defaultModel: "lm-local"
+  });
+
+  const writes = [];
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.chrome = {
+      storage: {
+        local: {
+          get: async () => ({ ...stored, providers: { ...stored.providers } }),
+          set: async (payload) => { writes.push(payload); }
+        }
+      },
+      runtime: { sendMessage: async () => ({ ok: true, models: [{ id: "m1", name: "Model 1" }] }) }
+    };
+    globalThis.document = {
+      getElementById: (id) => id === "model-select" ? { options: [{ textContent: "" }], remove() {}, appendChild() {} } : null,
+      createElement: () => ({ value: "", textContent: "" })
+    };
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ data: [] }) });
+
+    await switchProvider("openwebui");
+
+    assert.ok(writes.length >= 1);
+    assert.equal(writes[0].provider, "openwebui");
+    assert.equal(writes[0].baseUrl, "http://localhost:3000/api");
+    assert.equal(writes[0].apiKey, "sk-ui");
+    assert.equal(writes[0].model, "workspace-model");
+    assert.equal(writes[0].defaultModel, "workspace-model");
+    assert.equal(writes[0].providers.openwebui.defaultModel, "workspace-model");
+  } finally {
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+    globalThis.document = prevDoc;
+  }
+});
+
+test("sidebar clears stale provider model and sends canonical Open WebUI model id", async () => {
+  const { loadModels, switchProvider } = require("../sidebar/sidebar.js");
+  const swPath = require.resolve("../background/service-worker.js");
+
+  const storage = {
+    provider: "lmstudio",
+    baseUrl: "http://localhost:1234/v1",
+    apiKey: "",
+    model: "lmstudio-only",
+    defaultModel: "lmstudio-only",
+    providers: {
+      lmstudio: { baseUrl: "http://localhost:1234/v1", apiKey: "", defaultModel: "lmstudio-only" },
+      openwebui: { baseUrl: "http://localhost:3000/api", apiKey: "", defaultModel: "" }
+    }
+  };
+  const writes = [];
+  const modelSelectEl = { options: [{ value: "", textContent: "Auto Model" }], value: "", remove(idx) { this.options.splice(idx, 1); }, appendChild(opt) { this.options.push(opt); } };
+  const prevChrome = globalThis.chrome;
+  const prevDocument = globalThis.document;
+  const prevFetch = globalThis.fetch;
+
+  try {
+    globalThis.chrome = {
+      storage: {
+        local: {
+          get: async (defaults) => {
+            if (defaults && typeof defaults === "object" && !Array.isArray(defaults)) {
+              return { ...defaults, ...JSON.parse(JSON.stringify(storage)) };
+            }
+            return JSON.parse(JSON.stringify(storage));
+          },
+          set: async (payload) => {
+            writes.push(payload);
+            Object.assign(storage, payload);
+            if (payload.providers) storage.providers = { ...storage.providers, ...payload.providers };
+          }
+        }
+      },
+      runtime: {
+        sendMessage: async (msg) => {
+          if (msg?.type === "FETCH_MODELS") {
+            return { ok: true, models: [{ id: "custom-workspace-model", name: "Custom Workspace Model" }] };
+          }
+          return { ok: false };
+        }
+      }
+    };
+    globalThis.document = {
+      getElementById: (id) => (id === "model-select" ? modelSelectEl : null),
+      createElement: () => ({ value: "", textContent: "" })
+    };
+
+    await switchProvider("openwebui");
+    await loadModels();
+
+    assert.equal(storage.model, "");
+    assert.equal(storage.defaultModel, "");
+    assert.equal(storage.providers.openwebui.defaultModel, "");
+    assert.equal(modelSelectEl.value, "");
+    assert.ok(writes.length >= 1);
+    assert.ok(writes.some((w) => w.provider === "openwebui"));
+    assert.ok(writes.some((w) => w.model === "" && w.defaultModel === ""));
+
+    let onConnect = null;
+    const posted = [];
+    const fetchCalls = [];
+    delete require.cache[swPath];
+    globalThis.chrome.runtime.onConnect = { addListener: (fn) => { onConnect = fn; } };
+    globalThis.chrome.runtime.onMessage = { addListener: () => {} };
+    globalThis.chrome.runtime.onInstalled = { addListener: () => {} };
+    globalThis.chrome.runtime.onStartup = { addListener: () => {} };
+
+    require("../background/service-worker.js");
+    globalThis.fetch = async (url, options) => {
+      if (String(url).endsWith("/models")) {
+        return { ok: true, json: async () => ({ data: [{ id: "custom-workspace-model", name: "Custom Workspace Model" }] }) };
+      }
+      fetchCalls.push({ url, options: JSON.parse(options.body) });
+      return { ok: true, body: { getReader: () => ({ read: async () => ({ value: undefined, done: true }) }) } };
+    };
+
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: (msg) => posted.push(msg)
+    };
+    onConnect(port);
+    await port.handler({ action: "CHAT", messages: [{ role: "user", content: "hi" }] });
+
+    assert.equal(fetchCalls[0].url, "http://localhost:3000/api/chat/completions");
+    assert.equal(fetchCalls[0].options.model, "custom-workspace-model");
+    assert.deepEqual(posted.find((m) => m.type === "MODEL"), { type: "MODEL", model: "custom-workspace-model" });
+  } finally {
+    delete require.cache[swPath];
+    globalThis.chrome = prevChrome;
+    globalThis.document = prevDocument;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("stale display-name model resolves to canonical id in chat completions", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  const fetchBodies = [];
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  try {
+    delete require.cache[swPath];
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "",
+            model: "Custom Workspace Model",
+            defaultModel: "Custom Workspace Model",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+    require("../background/service-worker.js");
+    globalThis.fetch = async (url, options) => {
+      if (String(url).endsWith("/models")) {
+        return { ok: true, json: async () => ({ data: [{ id: "custom-workspace-model", name: "Custom Workspace Model" }] }) };
+      }
+      fetchBodies.push(JSON.parse(options.body));
+      return { ok: true, body: { getReader: () => ({ read: async () => ({ value: undefined, done: true }) }) } };
+    };
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: () => {}
+    };
+    onConnect(port);
+    await port.handler({ action: "CHAT", messages: [{ role: "user", content: "hi" }] });
+    assert.equal(fetchBodies[0].model, "custom-workspace-model");
+  } finally {
+    delete require.cache[swPath];
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("chat HTTP 400 error includes resolved model id for debugging", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  const posted = [];
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  try {
+    delete require.cache[swPath];
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "",
+            model: "custom-workspace-model",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+    require("../background/service-worker.js");
+    globalThis.fetch = async () => ({ ok: false, status: 400, text: async () => '{"detail":"Model not found"}' });
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: (msg) => posted.push(msg)
+    };
+    onConnect(port);
+    await port.handler({ action: "CHAT", messages: [{ role: "user", content: "hi" }] });
+    assert.equal(posted[0].type, "MODEL");
+    assert.equal(posted[1].type, "ERROR");
+    assert.match(posted[1].error, /HTTP 400/);
+    assert.match(posted[1].error, /Model not found/);
+    assert.match(posted[1].error, /\(model: "custom-workspace-model"\)/);
+  } finally {
+    delete require.cache[swPath];
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
   }
 });

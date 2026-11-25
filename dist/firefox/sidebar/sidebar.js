@@ -14,13 +14,22 @@ const fileInput = globalThis.document?.getElementById("file-input");
 const attachmentList = globalThis.document?.getElementById("attachment-list");
 const summarizeBtn = globalThis.document?.getElementById("btn-summarize");
 const draftReplyBtn = globalThis.document?.getElementById("btn-draft-reply");
+const keyTakeawaysBtn = globalThis.document?.getElementById("btn-key-takeaways");
 const providerBadge = globalThis.document?.getElementById("provider-badge");
+const providerSelect = globalThis.document?.getElementById("sidebar-provider-select");
 
 const PROVIDER_LABELS = {
   lmstudio: "LM Studio",
   ollama: "Ollama",
   openwebui: "Open WebUI",
   custom: "Custom",
+};
+
+const PROVIDER_DEFAULTS = {
+  lmstudio: { baseUrl: "http://localhost:1234/v1", apiKey: "", defaultModel: "" },
+  ollama: { baseUrl: "http://127.0.0.1:11434/v1", apiKey: "", defaultModel: "" },
+  openwebui: { baseUrl: "http://localhost:3000/api", apiKey: "", defaultModel: "" },
+  custom: { baseUrl: "http://127.0.0.1:8080/v1", apiKey: "", defaultModel: "" },
 };
 
 let conversationHistory = [];
@@ -145,14 +154,68 @@ function normalizeModelEntry(entry) {
     const id = entry.trim();
     return id ? { id, name: id } : null;
   }
-  const id = String(entry.id || entry.model || entry.name || "").trim();
+  // Canonical id first; Open WebUI may nest id/name under info.
+  const id = String(entry.id || entry.info?.id || entry.model || entry.name || entry.info?.name || "").trim();
   if (!id) return null;
-  const name = String(entry.name || id).trim() || id;
+  const name = String(entry.name || entry.info?.name || id).trim() || id;
   return { id, name };
+}
+
+function resolveModelSelection(models, requestedValue) {
+  const raw = String(requestedValue == null ? "" : requestedValue).trim();
+  if (!raw) return "";
+  const list = Array.isArray(models) ? models : [];
+  const exactId = list.find((m) => m.id === raw);
+  if (exactId) return exactId.id;
+  const exactName = list.find((m) => m.name === raw);
+  if (exactName) return exactName.id;
+  const lower = raw.toLowerCase();
+  const ci = list.find((m) => m.id.toLowerCase() === lower || m.name.toLowerCase() === lower);
+  return ci ? ci.id : "";
 }
 
 function normalizeModelList(list) {
   return Array.isArray(list) ? list.map(normalizeModelEntry).filter(Boolean) : [];
+}
+
+function getProviderProfile(stored, providerId) {
+  const id = PROVIDER_DEFAULTS[providerId] ? providerId : "lmstudio";
+  const profiles = stored?.providers && typeof stored.providers === "object" ? stored.providers : {};
+  const saved = profiles[id] && typeof profiles[id] === "object" ? profiles[id] : null;
+  const defaults = PROVIDER_DEFAULTS[id] || PROVIDER_DEFAULTS.lmstudio;
+
+  if (saved) {
+    return {
+      baseUrl: String(saved.baseUrl || defaults.baseUrl),
+      apiKey: String(saved.apiKey || ""),
+      defaultModel: String(saved.defaultModel || saved.model || ""),
+    };
+  }
+
+  // Backward compat: use top-level active settings when switching to the active provider
+  // and no explicit profile has been saved yet.
+  if (stored?.provider === id) {
+    return {
+      baseUrl: String(stored.baseUrl || defaults.baseUrl),
+      apiKey: String(stored.apiKey || ""),
+      defaultModel: String(stored.defaultModel || stored.model || ""),
+    };
+  }
+
+  return { ...defaults };
+}
+
+function syncProviderUi(providerId) {
+  const id = PROVIDER_DEFAULTS[providerId] ? providerId : "lmstudio";
+  const label = PROVIDER_LABELS[id] || PROVIDER_LABELS.custom;
+
+  if (providerSelect) providerSelect.value = id;
+  if (providerBadge) {
+    providerBadge.textContent = label;
+    providerBadge.dataset.provider = id;
+    providerBadge.title = `Active provider: ${label}`;
+  }
+  return id;
 }
 
 async function refreshProviderStatus() {
@@ -160,42 +223,83 @@ async function refreshProviderStatus() {
   let provider = "lmstudio";
   try {
     const stored = await api?.storage?.local?.get?.({ provider: "lmstudio" });
-    if (stored?.provider) provider = stored.provider;
+    if (stored?.provider && PROVIDER_DEFAULTS[stored.provider]) provider = stored.provider;
   } catch (error) {
-    // Keep the previous/default badge on storage errors.
+    // Keep the previous/default selection on storage errors.
   }
 
-  if (providerBadge) {
-    const label = PROVIDER_LABELS[provider] || PROVIDER_LABELS.custom;
-    providerBadge.textContent = label;
-    providerBadge.dataset.provider = provider;
-    providerBadge.title = `Active provider: ${label}`;
-  }
+  syncProviderUi(provider);
   return provider;
+}
+
+async function switchProvider(providerId) {
+  const api = globalThis.browser || globalThis.chrome;
+  const id = PROVIDER_DEFAULTS[providerId] ? providerId : "lmstudio";
+  syncProviderUi(id);
+
+  if (!api?.storage?.local?.get || !api?.storage?.local?.set) {
+    await loadModels();
+    return id;
+  }
+
+  try {
+    const stored = await api.storage.local.get(null);
+    const profile = getProviderProfile(stored, id);
+    const providers = {
+      ...(stored?.providers && typeof stored.providers === "object" ? stored.providers : {}),
+      [id]: profile,
+    };
+
+    await api.storage.local.set({
+      provider: id,
+      providers,
+      baseUrl: profile.baseUrl,
+      apiKey: profile.apiKey,
+      model: profile.defaultModel,
+      defaultModel: profile.defaultModel,
+    });
+  } catch (error) {
+    console.error("Failed to switch provider:", error);
+  }
+
+  await loadModels();
+  return id;
 }
 
 async function loadModels() {
   const api = globalThis.browser || globalThis.chrome;
   try {
     let models = [];
+    let fetchOk = false;
+    let stored = null;
+
+    if (api?.storage?.local?.get) {
+      stored = await api.storage.local.get(null).catch(() => null);
+    }
+
     if (api?.runtime?.sendMessage) {
       const res = await api.runtime.sendMessage({ type: "FETCH_MODELS" }).catch(() => null);
-      if (Array.isArray(res?.models)) {
+      if (res?.ok && Array.isArray(res.models)) {
         models = normalizeModelList(res.models);
+        fetchOk = true;
+      } else if (Array.isArray(res?.models)) {
+        models = normalizeModelList(res.models);
+        fetchOk = res.ok === true;
       } else if (Array.isArray(res?.models?.data)) {
         models = normalizeModelList(res.models.data);
+        fetchOk = res.ok === true;
       }
     }
 
     // Fallback: query storage + /models directly if service worker was still waking up
-    if (models.length === 0 && api?.storage?.local?.get && typeof globalThis.fetch === "function") {
-      const stored = await api.storage.local.get({ baseUrl: "http://127.0.0.1:1234/v1", apiKey: "" });
-      const baseUrl = normalizeBaseUrl(stored?.baseUrl);
+    if (!fetchOk && models.length === 0 && typeof globalThis.fetch === "function") {
+      const fallbackStored = stored || (await api?.storage?.local?.get?.({ baseUrl: "http://127.0.0.1:1234/v1", apiKey: "" }).catch(() => null));
+      const baseUrl = normalizeBaseUrl(fallbackStored?.baseUrl);
       const directRes = await globalThis.fetch(`${baseUrl}/models`, {
-        headers: buildAuthHeaders(stored?.apiKey, false)
-      });
-      if (directRes.ok) {
-        const data = await directRes.json();
+        headers: buildAuthHeaders(fallbackStored?.apiKey, false)
+      }).catch(() => null);
+      if (directRes?.ok) {
+        const data = await directRes.json().catch(() => null);
         const list = Array.isArray(data)
           ? data
           : Array.isArray(data?.data)
@@ -204,6 +308,7 @@ async function loadModels() {
           ? data.models
           : [];
         models = normalizeModelList(list);
+        fetchOk = true;
       }
     }
 
@@ -220,6 +325,27 @@ async function loadModels() {
       opt.textContent = m.name;
       selectEl.appendChild(opt);
     });
+
+    // Clear stale model/defaultModel when it no longer exists in the current provider.
+    const storedModel = String(stored?.defaultModel || stored?.model || "").trim();
+    const resolvedStoredModel = resolveModelSelection(models, storedModel);
+    if (fetchOk && storedModel && !resolvedStoredModel) {
+      const activeProvider = PROVIDER_DEFAULTS[stored?.provider] ? stored.provider : "lmstudio";
+      const providers = { ...(stored?.providers && typeof stored.providers === "object" ? stored.providers : {}) };
+      const activeProfile = { ...(getProviderProfile(stored, activeProvider) || {}), defaultModel: "" };
+      providers[activeProvider] = activeProfile;
+      try {
+        await api?.storage?.local?.set?.({ model: "", defaultModel: "", providers });
+      } catch (error) {
+        console.error("Failed to clear stale model:", error);
+      }
+      selectEl.value = "";
+    } else if (resolvedStoredModel) {
+      selectEl.value = resolvedStoredModel;
+    } else {
+      selectEl.value = "";
+    }
+
     return models;
   } catch (err) {
     console.error("Failed to load models:", err);
@@ -355,6 +481,14 @@ function buildQuickActionPrompt(kind, guidance) {
     );
   }
 
+  if (kind === "key-takeaways") {
+    return (
+      "Extract the key takeaways from the provided email thread or webpage as clear, concise bullet points." +
+      " Focus on decisions, risks, dates, and action items when present." +
+      extra
+    );
+  }
+
   return (
     "Draft a clear, ready-to-send reply to the latest message in the email thread." +
     " Use the provided email thread as context." +
@@ -481,8 +615,13 @@ function addMessageActions(bubble, rawText) {
   bubble.appendChild(actions);
 }
 
+providerSelect?.addEventListener("change", (e) => {
+  switchProvider(e.target.value);
+});
+
 summarizeBtn?.addEventListener("click", () => triggerQuickAction("summarize"));
 draftReplyBtn?.addEventListener("click", () => triggerQuickAction("draft-reply"));
+keyTakeawaysBtn?.addEventListener("click", () => triggerQuickAction("key-takeaways"));
 
 attachBtn?.addEventListener("click", () => fileInput?.click());
 
@@ -560,6 +699,10 @@ if (typeof module !== "undefined") {
     buildQuickActionPrompt,
     addMessageActions,
     refreshProviderStatus,
+    getProviderProfile,
+    syncProviderUi,
+    switchProvider,
+    PROVIDER_DEFAULTS,
   };
 }
 
