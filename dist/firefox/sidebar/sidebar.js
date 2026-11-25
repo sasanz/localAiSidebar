@@ -432,6 +432,14 @@ async function sendMessage(overrideText) {
   port.onMessage.addListener((msg) => {
     if (msg.type === "THINKING" && !assistantText) {
       assistantBubble.innerHTML = "<em>Thinking...</em>";
+    } else if (msg.type === "STATUS") {
+      // Live stream progress ("Connecting to <host> (<model>)...",
+      // "Receiving stream (N chunks, M chars)...") — show it inside the
+      // assistant bubble instead of freezing on "Thinking...".
+      if (!assistantText) {
+        const status = escapeHtml(String(msg.status || "Working..."));
+        assistantBubble.innerHTML = `<em>${status}</em>`;
+      }
     } else if (msg.type === "CHUNK") {
       assistantText += msg.content || "";
       assistantBubble.innerHTML = renderMarkdown(assistantText);

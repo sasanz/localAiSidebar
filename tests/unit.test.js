@@ -446,12 +446,14 @@ test("service worker handles page context and ai-stream chat errors with context
       pageContext: { title: "T", url: "https://a.com", text: "1234567890" }
     });
 
-    // Expect both MODEL and ERROR messages when there's a chat error
-    assert.equal(posted.length, 2);
+    // Expect MODEL, STATUS (connecting), and ERROR messages when there's a chat error
+    assert.equal(posted.length, 3);
     assert.deepEqual(posted[0], { type: "MODEL", model: "test-model" });
-    assert.equal(posted[1].type, "ERROR");
-    assert.match(posted[1].error, /HTTP 500: Server failure/);
-    assert.match(posted[1].error, /\(model: "test-model", base_model: "none"\)/);
+    assert.equal(posted[1].type, "STATUS");
+    assert.match(posted[1].status, /^Connecting to .+ \(test-model\)\.\.\.$/);
+    assert.equal(posted[2].type, "ERROR");
+    assert.match(posted[2].error, /HTTP 500: Server failure/);
+    assert.match(posted[2].error, /\(model: "test-model", base_model: "none"\)/);
     assert.equal(fetchBody.messages[0].role, "system");
     assert.equal(fetchBody.messages[0].content.includes("Content:\n12345"), true);
     assert.equal(fetchBody.messages[0].content.includes("1234567890"), false);
@@ -1327,10 +1329,11 @@ test("chat HTTP 400 error includes resolved model id for debugging", async () =>
     onConnect(port);
     await port.handler({ action: "CHAT", messages: [{ role: "user", content: "hi" }] });
     assert.equal(posted[0].type, "MODEL");
-    assert.equal(posted[1].type, "ERROR");
-    assert.match(posted[1].error, /HTTP 400/);
-    assert.match(posted[1].error, /Model not found/);
-    assert.match(posted[1].error, /\(model: "custom-workspace-model", base_model: "none"\)/);
+    const error = posted.find((m) => m.type === "ERROR");
+    assert.ok(error, `expected an ERROR message, got ${JSON.stringify(posted)}`);
+    assert.match(error.error, /HTTP 400/);
+    assert.match(error.error, /Model not found/);
+    assert.match(error.error, /\(model: "custom-workspace-model", base_model: "none"\)/);
   } finally {
     delete require.cache[swPath];
     globalThis.chrome = prevChrome;
@@ -1415,7 +1418,7 @@ test("Open WebUI 400 Model not found retries the workspace base model with syste
       chatBodies[1].messages.some((m) => m.content === "Workspace system prompt"),
       "retry must include the workspace system prompt"
     );
-    assert.deepEqual(chatBodies[1].files, [{ id: "kb-1" }]);
+    assert.deepEqual(chatBodies[1].files, [{ type: "collection", id: "kb-1" }]);
   } finally {
     delete require.cache[swPath];
     delete globalThis.chrome;
@@ -1427,11 +1430,12 @@ test("Open WebUI 400 Model not found retries the workspace base model with syste
 // Cycle 9: Open WebUI chat completions parsing (SSE + non-streaming JSON)
 // ---------------------------------------------------------------------------
 
-function makeStreamResponse(chunks) {
+function makeStreamResponse(chunks, extra = {}) {
   const queue = [...chunks];
   const encoder = new TextEncoder();
   return {
     ok: true,
+    ...extra,
     body: {
       getReader: () => ({
         read: async () => {
@@ -1443,7 +1447,7 @@ function makeStreamResponse(chunks) {
   };
 }
 
-async function runOpenWebUiChat(responseFactory, messages) {
+async function runOpenWebUiChat(responseFactory, messages, modelsPayload) {
   const swPath = require.resolve("../background/service-worker.js");
   let onConnect = null;
   const posted = [];
@@ -1476,7 +1480,7 @@ async function runOpenWebUiChat(responseFactory, messages) {
 
     globalThis.fetch = async (url, options) => {
       if (String(url).endsWith("/models")) {
-        return { ok: true, json: async () => ({ data: [{ id: "test-model", name: "Test Model" }] }) };
+        return { ok: true, json: async () => (modelsPayload || { data: [{ id: "test-model", name: "Test Model" }] }) };
       }
       fetchBodies.push(JSON.parse(options.body));
       return responseFactory();
@@ -1547,4 +1551,87 @@ test("processThinkBlocks strips think blocks only when an answer follows", () =>
   assert.equal(processThinkBlocks("<think>a</think><think>b</think>final answer"), "final answer");
   assert.equal(processThinkBlocks("<think>only reasoning"), "");
   assert.equal(processThinkBlocks("<think>only reasoning", { surfaceThink: true }), "only reasoning");
+});
+
+// ---------------------------------------------------------------------------
+// Cycle 10: live stream telemetry (STATUS), files normalization, SSE variants
+// ---------------------------------------------------------------------------
+
+test("normalizeKnowledgeFiles maps id-bearing knowledge entries to the Open WebUI files schema", () => {
+  const { normalizeKnowledgeFiles } = require("../background/service-worker.js");
+  assert.deepEqual(
+    normalizeKnowledgeFiles([
+      { id: "kb-1" },
+      { id: "kb-2", type: "file" },
+      { id: "kb-3", type: "" },
+      { noId: true }
+    ]),
+    [
+      { type: "collection", id: "kb-1" },
+      { type: "file", id: "kb-2" },
+      { type: "collection", id: "kb-3" }
+    ]
+  );
+  assert.equal(normalizeKnowledgeFiles(null), null);
+  assert.equal(normalizeKnowledgeFiles([]), null);
+});
+
+test("Open WebUI SSE accepts data:{...} without a space after the colon", async () => {
+  const sse = [
+    `data:${JSON.stringify({ choices: [{ delta: { content: "NoSpaceHello" } }] })}\n\n`,
+    "data:[DONE]\n\n"
+  ];
+  const { posted } = await runOpenWebUiChat(() => makeStreamResponse(sse));
+  const chunks = posted.filter((m) => m.type === "CHUNK").map((m) => m.content);
+  assert.ok(chunks.includes("NoSpaceHello"), `expected a NoSpaceHello chunk, got ${JSON.stringify(posted)}`);
+  assert.equal(posted.some((m) => m.type === "ERROR"), false);
+});
+
+test("Open WebUI extracts visible text from delta.thinking and message.thinking chunks", async () => {
+  const sse = [
+    `data: ${JSON.stringify({ choices: [{ delta: { thinking: "delta thinking text" } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ message: { thinking: "message thinking text" } }] })}\n\n`,
+    "data: [DONE]\n\n"
+  ];
+  const { posted } = await runOpenWebUiChat(() => makeStreamResponse(sse));
+  const visible = posted.filter((m) => m.type === "CHUNK").map((m) => m.content).join("");
+  assert.ok(visible.includes("delta thinking text"), `expected delta.thinking text in ${JSON.stringify(posted)}`);
+  assert.ok(visible.includes("message thinking text"), `expected message.thinking text in ${JSON.stringify(posted)}`);
+  assert.equal(posted.some((m) => m.type === "ERROR"), false);
+});
+
+test("Open WebUI stream posts live STATUS messages while waiting", async () => {
+  const sse = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "Hi" } }] })}\n\n`,
+    "data: [DONE]\n\n"
+  ];
+  const { posted } = await runOpenWebUiChat(() => makeStreamResponse(sse));
+  const statuses = posted.filter((m) => m.type === "STATUS").map((m) => m.status);
+  assert.ok(
+    statuses.some((s) => /^Connecting to .+ \(test-model\)\.\.\.$/.test(s)),
+    `expected a Connecting STATUS, got ${JSON.stringify(statuses)}`
+  );
+  assert.ok(
+    statuses.some((s) => /^Receiving stream \(\d+ chunks, \d+ chars\)\.\.\.$/.test(s)),
+    `expected a Receiving stream STATUS, got ${JSON.stringify(statuses)}`
+  );
+});
+
+test("Open WebUI 200 OK stream with 0 visible chars reports HTTP, Content-Type, chunks, and raw body", async () => {
+  const sse = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "" } }] })}\n\n`,
+    "data: [DONE]\n\n"
+  ];
+  const { posted } = await runOpenWebUiChat(() =>
+    makeStreamResponse(sse, {
+      status: 200,
+      headers: { get: (name) => (name === "content-type" ? "text/event-stream" : "") }
+    })
+  );
+  const errors = posted.filter((m) => m.type === "ERROR");
+  assert.ok(errors.length > 0, `expected an ERROR, got ${JSON.stringify(posted)}`);
+  assert.match(errors[0].error, /HTTP 200/);
+  assert.match(errors[0].error, /Content-Type: text\/event-stream/);
+  assert.match(errors[0].error, /chunks: \d+/);
+  assert.match(errors[0].error, /raw: "data:/);
 });

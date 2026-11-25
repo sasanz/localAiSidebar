@@ -1,5 +1,7 @@
 const extApi = globalThis.browser || globalThis.chrome;
 
+const CHAT_STREAM_STALL_MS = 45000;
+
 function initSidePanel() {
   if (extApi?.sidePanel?.setOptions) {
     extApi.sidePanel.setOptions({ path: "sidebar/sidebar.html", enabled: true }).catch(() => {});
@@ -75,6 +77,8 @@ function extractChunkText(json) {
   if (content) return content;
   const reasoning =
     extractContentText(message.reasoning_content) ||
+    extractContentText(message.thinking) ||
+    extractContentText(choice.delta?.thinking) ||
     extractContentText(choice.delta?.reasoning_content) ||
     extractContentText(choice.message?.reasoning_content);
   if (reasoning) return reasoning;
@@ -172,6 +176,22 @@ function extractKnowledge(entry) {
   return Array.isArray(knowledge) && knowledge.length > 0 ? knowledge : null;
 }
 
+// Normalize workspace knowledge entries into Open WebUI's
+// /api/chat/completions "files" schema:
+//   [{ type: "collection" | "file" | ..., id: "<knowledge id>" }]
+// Entries without an id are dropped.
+function normalizeKnowledgeFiles(knowledge) {
+  if (!Array.isArray(knowledge)) return null;
+  const files = [];
+  for (const entry of knowledge) {
+    const id = String(entry?.id || "").trim();
+    if (!id) continue;
+    const type = String(entry?.type || "collection").trim() || "collection";
+    files.push({ type, id });
+  }
+  return files.length > 0 ? files : null;
+}
+
 async function fetchAvailableModels(customBaseUrl, customApiKey) {
   const settings = await getSettings();
   const baseUrl = normalizeBaseUrl(customBaseUrl || settings.baseUrl);
@@ -246,6 +266,28 @@ extApi?.runtime.onConnect.addListener((port) => {
 
     controller = new AbortController();
 
+    // Stall diagnostics are armed before the read loop and re-armed on every
+    // chunk; they abort the fetch and post an ERROR when no bytes arrive
+    // within CHAT_STREAM_STALL_MS.
+    let stallTimer = null;
+    const clearStallTimer = () => {
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+    const armStallTimer = () => {
+      clearStallTimer();
+      stallTimer = setTimeout(() => {
+        stallTimer = null;
+        try { controller.abort(); } catch { /* stream already ended */ }
+        port.postMessage({
+          type: "ERROR",
+          error: `Stream stalled: no data received from ${baseUrl} within ${CHAT_STREAM_STALL_MS / 1000}s`
+        });
+      }, CHAT_STREAM_STALL_MS);
+    };
+
     try {
       const settings = await getSettings();
       const baseUrl = normalizeBaseUrl(settings.baseUrl);
@@ -273,6 +315,7 @@ extApi?.runtime.onConnect.addListener((port) => {
         return;
       }
       port.postMessage({ type: "MODEL", model });
+      port.postMessage({ type: "STATUS", status: `Connecting to ${baseUrl} (${model})...` });
 
       let systemContent = settings.systemPrompt || DEFAULT_SETTINGS.systemPrompt;
       if (msg.pageContext?.text) {
@@ -294,8 +337,9 @@ extApi?.runtime.onConnect.addListener((port) => {
       const requestBody = { model, messages: fullMessages, stream: true };
       const meta = modelCatalog.get(model);
       const knowledge = Array.isArray(meta?.knowledge) ? meta.knowledge : null;
-      if (knowledge && knowledge.length > 0) {
-        requestBody.files = knowledge;
+      const files = normalizeKnowledgeFiles(knowledge);
+      if (files) {
+        requestBody.files = files;
       }
 
       let response = await fetch(`${baseUrl}/chat/completions`, {
@@ -316,8 +360,9 @@ extApi?.runtime.onConnect.addListener((port) => {
           if (meta.systemPrompt && !requestBody.messages.some((m) => m?.content === meta.systemPrompt)) {
             retryBody.messages = [{ role: "system", content: meta.systemPrompt }, ...requestBody.messages];
           }
-          if (Array.isArray(meta.knowledge) && meta.knowledge.length > 0) {
-            retryBody.files = meta.knowledge;
+          const retryFiles = normalizeKnowledgeFiles(meta.knowledge);
+          if (retryFiles) {
+            retryBody.files = retryFiles;
           }
           response = await fetch(`${baseUrl}/chat/completions`, {
             method: "POST",
@@ -344,6 +389,17 @@ extApi?.runtime.onConnect.addListener((port) => {
       let assistantText = "";
       let postedText = "";
       let pendingText = "";
+      let chunkCount = 0;
+      let receivedChars = 0;
+
+      // Progress: post "Receiving stream (N chunks, M chars)..." for every
+      // chunk read so the sidebar shows real-time status while waiting.
+      const postStreamStatus = () => {
+        port.postMessage({
+          type: "STATUS",
+          status: `Receiving stream (${chunkCount} chunks, ${receivedChars} chars)...`
+        });
+      };
 
       // Post any answer text that processThinkBlocks now accepts. While the
       // model is still inside an open <think> block this yields "", so the
@@ -370,6 +426,7 @@ extApi?.runtime.onConnect.addListener((port) => {
         const contentText = extractContentText(message.content);
         const text = extractChunkText(json);
         if (!text) return;
+        receivedChars += text.length;
         if (!contentText) {
           // No content in this chunk: the text is reasoning or output_text.
           // Hold it back — if the final answer still arrives later it is
@@ -385,10 +442,12 @@ extApi?.runtime.onConnect.addListener((port) => {
         postNewText(false);
       };
 
+      // Accept SSE "data: {...}" and "data:{...}" variants alike.
       const processSseLine = (line) => {
         const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) return false;
-        const payload = trimmed.slice(5).trim();
+        const dataMatch = trimmed.match(/^data:(.*)$/);
+        if (!dataMatch) return false;
+        const payload = dataMatch[1].trim();
         if (payload === "[DONE]") return true;
         if (payload) {
           try {
@@ -400,11 +459,13 @@ extApi?.runtime.onConnect.addListener((port) => {
         return false;
       };
 
+      armStallTimer();
       if (reader) {
         let sawDone = false;
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
+          chunkCount++;
           const chunkText = decoder.decode(value, { stream: true });
           rawBodyText += chunkText;
           buffer += chunkText;
@@ -418,6 +479,8 @@ extApi?.runtime.onConnect.addListener((port) => {
               break;
             }
           }
+          armStallTimer();
+          postStreamStatus();
           if (sawDone) break;
         }
         if (buffer.trim()) {
@@ -425,6 +488,7 @@ extApi?.runtime.onConnect.addListener((port) => {
           buffer = "";
         }
       }
+      clearStallTimer();
 
       // Some servers answer with application/json even when streaming was
       // requested; fall back to parsing the accumulated body.
@@ -440,12 +504,20 @@ extApi?.runtime.onConnect.addListener((port) => {
       const finalText = postNewText(true);
 
       if (!finalText.trim()) {
-        port.postMessage({ type: "ERROR", error: "Empty response from model (0 tokens returned)" });
+        // 200 OK but nothing visible: report the diagnostic details so the
+        // user can see what came back instead of a blank bubble.
+        const contentType = String(response.headers?.get?.("content-type") || "unknown");
+        const rawPreview = rawBodyText.slice(0, 200);
+        port.postMessage({
+          type: "ERROR",
+          error: `Empty response from model (0 tokens returned); HTTP ${response.status}; Content-Type: ${contentType}; chunks: ${chunkCount}; raw: "${rawPreview}"`
+        });
         return;
       }
 
       port.postMessage({ type: "DONE" });
     } catch (err) {
+      clearStallTimer();
       if (err.name !== "AbortError") {
         port.postMessage({ type: "ERROR", error: err.message || "Connection failed." });
       }
@@ -465,6 +537,7 @@ if (typeof module !== "undefined") {
     getModelId,
     extractContentText,
     extractChunkText,
+    normalizeKnowledgeFiles,
     processThinkBlocks
   };
 }
