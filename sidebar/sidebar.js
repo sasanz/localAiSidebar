@@ -440,6 +440,8 @@ async function sendMessage(overrideText) {
       if (assistantText) {
         conversationHistory.push({ role: "assistant", content: assistantText });
         addMessageActions(assistantBubble, assistantText);
+      } else {
+        assistantBubble.innerHTML = `<span style="color:#f28b82;">Error: Empty response from model (0 tokens returned)</span>`;
       }
       activePort = null;
       setStreamingState(false);

@@ -46,6 +46,61 @@ function buildAuthHeaders(apiKey, includeContentType = true) {
   return headers;
 }
 
+// --- /chat/completions response parsing ----------------------------------------
+
+// Extract text from a content field: plain strings, or arrays of content parts
+// that carry text (OpenAI-style [{ type: "text", text: "..." }]).
+function extractContentText(value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part.text === "string") return part.text;
+        return "";
+      })
+      .join("");
+  }
+  return "";
+}
+
+// Extract the user-visible text from a streamed or non-streamed chat chunk.
+// Falls back to reasoning fields (and output_text) when `content` is empty so
+// reasoning-only responses still yield text instead of a blank bubble.
+function extractChunkText(json) {
+  const choices = Array.isArray(json?.choices) ? json.choices : [];
+  const choice = choices[0] || {};
+  const message = choice.message || choice.delta || {};
+  const content = extractContentText(message.content);
+  if (content) return content;
+  const reasoning =
+    extractContentText(message.reasoning_content) ||
+    extractContentText(choice.delta?.reasoning_content) ||
+    extractContentText(choice.message?.reasoning_content);
+  if (reasoning) return reasoning;
+  return extractContentText(json.output_text) || extractContentText(message.output_text);
+}
+
+// Strip <think>...</think> blocks when a final answer follows them; when the
+// entire output was inside <think> (e.g. max tokens hit), surface the think
+// content instead of returning a blank string.
+function processThinkBlocks(text, { surfaceThink = false } = {}) {
+  const raw = String(text || "");
+  if (!raw.includes("<think")) return raw.trim();
+  const thinkBlocks = [];
+  const remaining = raw.replace(/<think\b[^>]*>[\s\S]*?(<\/think>|$)/gi, (match) => {
+    thinkBlocks.push(match);
+    return "";
+  });
+  const answer = remaining.trim();
+  if (answer) return answer;
+  if (!surfaceThink) return "";
+  return thinkBlocks
+    .map((block) => block.replace(/^<think\b[^>]*>/i, "").replace(/<\/think>$/i, ""))
+    .join("")
+    .trim();
+}
+
 function isRestricted(url) {
   if (!url || typeof url !== "string") return true;
   return /^(chrome|edge|about|chrome-extension|moz-extension):/i.test(url);
@@ -282,43 +337,111 @@ extApi?.runtime.onConnect.addListener((port) => {
         return;
       }
 
-      const reader = response.body.getReader();
+      const reader = response.body?.getReader ? response.body.getReader() : null;
       const decoder = new TextDecoder("utf-8");
       let buffer = "";
+      let rawBodyText = "";
+      let assistantText = "";
+      let postedText = "";
+      let pendingText = "";
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "[DONE]") {
-            port.postMessage({ type: "DONE" });
-            return;
-          }
-          try {
-            const json = JSON.parse(payload);
-            if (typeof json.model === "string" && json.model && json.model !== model) {
-              model = json.model;
-              port.postMessage({ type: "MODEL", model });
-            }
-            const delta = json.choices?.[0]?.delta || {};
-            if (delta.reasoning_content || delta.reasoning) {
-              port.postMessage({ type: "THINKING" });
-            }
-            if (typeof delta.content === "string" && delta.content.length > 0) {
-              port.postMessage({ type: "CHUNK", content: delta.content });
-            }
-          } catch {
-            // Ignore partial JSON frames
+      // Post any answer text that processThinkBlocks now accepts. While the
+      // model is still inside an open <think> block this yields "", so the
+      // stream is never cut short on empty-content intermediate chunks.
+      const postNewText = (surfaceThink) => {
+        const finalText = processThinkBlocks(assistantText, { surfaceThink });
+        if (finalText.startsWith(postedText)) {
+          const rest = finalText.slice(postedText.length);
+          if (rest) {
+            port.postMessage({ type: "CHUNK", content: rest });
+            postedText = finalText;
           }
         }
+        return finalText;
+      };
+
+      const processJsonChunk = (json) => {
+        if (typeof json?.model === "string" && json.model && json.model !== model) {
+          model = json.model;
+          port.postMessage({ type: "MODEL", model });
+        }
+        const choice = Array.isArray(json?.choices) ? json.choices[0] : null;
+        const message = choice ? (choice.message || choice.delta || {}) : {};
+        const contentText = extractContentText(message.content);
+        const text = extractChunkText(json);
+        if (!text) return;
+        if (!contentText) {
+          // No content in this chunk: the text is reasoning or output_text.
+          // Hold it back — if the final answer still arrives later it is
+          // dropped, and if the stream ends here we surface it instead of
+          // returning a blank bubble.
+          pendingText += text;
+          if (!postedText) port.postMessage({ type: "THINKING" });
+          return;
+        }
+        // A real answer follows the buffered reasoning.
+        pendingText = "";
+        assistantText += text;
+        postNewText(false);
+      };
+
+      const processSseLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) return false;
+        const payload = trimmed.slice(5).trim();
+        if (payload === "[DONE]") return true;
+        if (payload) {
+          try {
+            processJsonChunk(JSON.parse(payload));
+          } catch {
+            // Ignore partial or malformed frames.
+          }
+        }
+        return false;
+      };
+
+      if (reader) {
+        let sawDone = false;
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const chunkText = decoder.decode(value, { stream: true });
+          rawBodyText += chunkText;
+          buffer += chunkText;
+
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+
+          for (const rawLine of lines) {
+            if (processSseLine(rawLine)) {
+              sawDone = true;
+              break;
+            }
+          }
+          if (sawDone) break;
+        }
+        if (buffer.trim()) {
+          processSseLine(buffer);
+          buffer = "";
+        }
+      }
+
+      // Some servers answer with application/json even when streaming was
+      // requested; fall back to parsing the accumulated body.
+      if (!assistantText && rawBodyText) {
+        try {
+          processJsonChunk(JSON.parse(rawBodyText));
+        } catch {
+          // Not JSON; SSE parsing above already handled text frames.
+        }
+      }
+
+      if (!assistantText) assistantText = pendingText;
+      const finalText = postNewText(true);
+
+      if (!finalText.trim()) {
+        port.postMessage({ type: "ERROR", error: "Empty response from model (0 tokens returned)" });
+        return;
       }
 
       port.postMessage({ type: "DONE" });
@@ -339,6 +462,9 @@ if (typeof module !== "undefined") {
     normalizeBaseUrl,
     buildAuthHeaders,
     normalizeModelEntry,
-    getModelId
+    getModelId,
+    extractContentText,
+    extractChunkText,
+    processThinkBlocks
   };
 }

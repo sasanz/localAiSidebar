@@ -1422,3 +1422,129 @@ test("Open WebUI 400 Model not found retries the workspace base model with syste
     delete globalThis.fetch;
   }
 });
+
+// ---------------------------------------------------------------------------
+// Cycle 9: Open WebUI chat completions parsing (SSE + non-streaming JSON)
+// ---------------------------------------------------------------------------
+
+function makeStreamResponse(chunks) {
+  const queue = [...chunks];
+  const encoder = new TextEncoder();
+  return {
+    ok: true,
+    body: {
+      getReader: () => ({
+        read: async () => {
+          if (queue.length === 0) return { value: undefined, done: true };
+          return { value: encoder.encode(queue.shift()), done: false };
+        }
+      })
+    }
+  };
+}
+
+async function runOpenWebUiChat(responseFactory, messages) {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  const posted = [];
+  const fetchBodies = [];
+
+  try {
+    delete require.cache[swPath];
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "",
+            model: "test-model",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+
+    globalThis.fetch = async (url, options) => {
+      if (String(url).endsWith("/models")) {
+        return { ok: true, json: async () => ({ data: [{ id: "test-model", name: "Test Model" }] }) };
+      }
+      fetchBodies.push(JSON.parse(options.body));
+      return responseFactory();
+    };
+
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: (msg) => posted.push(msg)
+    };
+    onConnect(port);
+    await port.handler({ action: "CHAT", messages: messages || [{ role: "user", content: "hi" }] });
+    return { posted, fetchBodies };
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
+  }
+}
+
+test("Open WebUI SSE stream posts the answer when reasoning_content arrives before delta.content", async () => {
+  const sse = [
+    `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Thinking about it" } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "Hello there" } }] })}\n\n`,
+    "data: [DONE]\n\n"
+  ];
+  const { posted, fetchBodies } = await runOpenWebUiChat(() => makeStreamResponse(sse));
+  assert.equal(fetchBodies[0].stream, true);
+  const chunks = posted.filter((m) => m.type === "CHUNK").map((m) => m.content);
+  assert.ok(chunks.includes("Hello there"), `expected answer chunk, got ${JSON.stringify(posted)}`);
+  assert.equal(posted[posted.length - 1].type, "DONE");
+});
+
+test("Open WebUI reasoning-only SSE stream surfaces the reasoning text instead of a blank bubble", async () => {
+  const sse = [
+    `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Model is thinking out loud" } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "length" }] })}\n\n`,
+    "data: [DONE]\n\n"
+  ];
+  const { posted } = await runOpenWebUiChat(() => makeStreamResponse(sse));
+  const chunks = posted.filter((m) => m.type === "CHUNK").map((m) => m.content);
+  assert.ok(chunks.includes("Model is thinking out loud"), `expected the reasoning chunk, got ${JSON.stringify(posted)}`);
+  assert.equal(posted[posted.length - 1].type, "DONE");
+});
+
+test("Open WebUI answers with non-streaming JSON even when stream: true was requested", async () => {
+  const body = JSON.stringify({ choices: [{ message: { role: "assistant", content: "Hi from JSON" } }] });
+  const { posted, fetchBodies } = await runOpenWebUiChat(() => makeStreamResponse([body]));
+  assert.equal(fetchBodies[0].stream, true);
+  const chunks = posted.filter((m) => m.type === "CHUNK").map((m) => m.content);
+  assert.ok(chunks.includes("Hi from JSON"), `expected JSON content chunk, got ${JSON.stringify(posted)}`);
+  assert.equal(posted[posted.length - 1].type, "DONE");
+});
+
+test("Open WebUI empty 200 OK response surfaces a clear error instead of a blank bubble", async () => {
+  const { posted } = await runOpenWebUiChat(() => makeStreamResponse([]));
+  const errors = posted.filter((m) => m.type === "ERROR");
+  assert.ok(errors.length > 0, `expected an ERROR, got ${JSON.stringify(posted)}`);
+  assert.match(errors[0].error, /Empty response from model \(0 tokens returned\)/);
+  assert.equal(posted.some((m) => m.type === "DONE"), false);
+});
+
+test("processThinkBlocks strips think blocks only when an answer follows", () => {
+  const { processThinkBlocks } = require("../background/service-worker.js");
+  assert.equal(processThinkBlocks("<think>reasoning</think>Answer"), "Answer");
+  assert.equal(processThinkBlocks("<think>a</think><think>b</think>final answer"), "final answer");
+  assert.equal(processThinkBlocks("<think>only reasoning"), "");
+  assert.equal(processThinkBlocks("<think>only reasoning", { surfaceThink: true }), "only reasoning");
+});
