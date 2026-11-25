@@ -1,6 +1,6 @@
 const extApi = globalThis.browser || globalThis.chrome;
 
-const CHAT_STREAM_STALL_MS = 45000;
+const CHAT_STREAM_STALL_MS = 120000;
 
 function initSidePanel() {
   if (extApi?.sidePanel?.setOptions) {
@@ -39,6 +39,17 @@ function normalizeBaseUrl(rawUrl) {
   if (lower.endsWith("/api")) return u;
   if (!lower.endsWith("/v1")) u += "/v1";
   return u;
+}
+
+// Open WebUI serves its native chat/completions endpoints under /api (not /api/v1).
+function isOpenWebUiUrl(baseUrl) {
+  try {
+    const url = new URL(String(baseUrl || ""));
+    const p = url.pathname.replace(/\/+$/, "") || "/";
+    return p === "/api" || p.endsWith("/api");
+  } catch {
+    return false;
+  }
 }
 
 function buildAuthHeaders(apiKey, includeContentType = true) {
@@ -342,11 +353,47 @@ extApi?.runtime.onConnect.addListener((port) => {
         requestBody.files = files;
       }
 
+      // Open WebUI returns a single JSON response (no SSE) when knowledge
+      // files are attached. Disable streaming so long RAG + GPU inference
+      // completes as one response instead of hanging on an open SSE stream.
+      if (isOpenWebUiUrl(baseUrl) && requestBody.files) {
+        requestBody.stream = false;
+      }
+
+      // Keep the MV3 service worker port alive while the server spins up.
+      // RAG retrieval + GPU inference can take minutes before HTTP headers
+      // arrive, so post an elapsed-time STATUS every second.
+      let waitTicker = null;
+      const waitStartedAt = Date.now();
+      const clearWaitTicker = () => {
+        if (waitTicker) {
+          clearInterval(waitTicker);
+          waitTicker = null;
+        }
+      };
+      const postWaitStatus = () => {
+        const elapsed = Math.floor((Date.now() - waitStartedAt) / 1000);
+        port.postMessage({
+          type: "STATUS",
+          status: `Waiting for Open WebUI response (${elapsed}s)...`
+        });
+      };
+      waitTicker = setInterval(postWaitStatus, 1000);
+
       let response = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
         headers: buildAuthHeaders(settings.apiKey),
         body: JSON.stringify(requestBody),
         signal: controller.signal
+      });
+      clearWaitTicker();
+
+      // Report the HTTP status immediately so the sidebar shows progress
+      // while the body is read (especially for non-streaming JSON responses).
+      const responseContentType = String(response.headers?.get?.("content-type") || "unknown");
+      port.postMessage({
+        type: "STATUS",
+        status: `HTTP ${response.status} (${responseContentType}) — reading response...`
       });
 
       // Open WebUI workspace models can be listed while their base model is not
@@ -538,6 +585,7 @@ if (typeof module !== "undefined") {
     extractContentText,
     extractChunkText,
     normalizeKnowledgeFiles,
-    processThinkBlocks
+    processThinkBlocks,
+    isOpenWebUiUrl
   };
 }

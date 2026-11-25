@@ -446,14 +446,14 @@ test("service worker handles page context and ai-stream chat errors with context
       pageContext: { title: "T", url: "https://a.com", text: "1234567890" }
     });
 
-    // Expect MODEL, STATUS (connecting), and ERROR messages when there's a chat error
-    assert.equal(posted.length, 3);
+    // Expect MODEL, STATUS (connecting), STATUS (HTTP response), and ERROR messages when there's a chat error
+    assert.equal(posted.length, 4);
     assert.deepEqual(posted[0], { type: "MODEL", model: "test-model" });
     assert.equal(posted[1].type, "STATUS");
     assert.match(posted[1].status, /^Connecting to .+ \(test-model\)\.\.\.$/);
-    assert.equal(posted[2].type, "ERROR");
-    assert.match(posted[2].error, /HTTP 500: Server failure/);
-    assert.match(posted[2].error, /\(model: "test-model", base_model: "none"\)/);
+    assert.equal(posted[3].type, "ERROR");
+    assert.match(posted[3].error, /HTTP 500: Server failure/);
+    assert.match(posted[3].error, /\(model: "test-model", base_model: "none"\)/);
     assert.equal(fetchBody.messages[0].role, "system");
     assert.equal(fetchBody.messages[0].content.includes("Content:\n12345"), true);
     assert.equal(fetchBody.messages[0].content.includes("1234567890"), false);
@@ -1455,6 +1455,11 @@ async function runOpenWebUiChat(responseFactory, messages, modelsPayload) {
 
   try {
     delete require.cache[swPath];
+    // Derive model from modelsPayload if provided, otherwise use default
+    const modelFromPayload =
+      modelsPayload && modelsPayload.data && modelsPayload.data.length > 0
+        ? modelsPayload.data[0].id || "test-model"
+        : "test-model";
     globalThis.chrome = {
       runtime: {
         onMessage: { addListener: () => {} },
@@ -1468,7 +1473,7 @@ async function runOpenWebUiChat(responseFactory, messages, modelsPayload) {
             provider: "openwebui",
             baseUrl: "http://localhost:3000/api",
             apiKey: "",
-            model: "test-model",
+            model: modelFromPayload,
             systemPrompt: "Sys",
             maxContextChars: 100
           })
@@ -1634,4 +1639,84 @@ test("Open WebUI 200 OK stream with 0 visible chars reports HTTP, Content-Type, 
   assert.match(errors[0].error, /Content-Type: text\/event-stream/);
   assert.match(errors[0].error, /chunks: \d+/);
   assert.match(errors[0].error, /raw: "data:/);
+});
+
+// ---------------------------------------------------------------------------
+// Cycle 11: Open WebUI stream:false with knowledge files + wait ticker
+// ---------------------------------------------------------------------------
+
+test("Open WebUI with Knowledge files sends stream:false and renders choices[0].message.content", async () => {
+  const { posted, fetchBodies } = await runOpenWebUiChat(
+    () =>
+      makeStreamResponse(
+        [JSON.stringify({ choices: [{ message: { role: "assistant", content: "Knowledge answer" } }] })],
+        { headers: { get: (name) => (name === "content-type" ? "application/json" : "") } }
+      ),
+    undefined,
+    {
+      data: [
+        {
+          id: "workspace-model",
+          name: "Workspace Model",
+          info: { meta: { knowledge: [{ type: "collection", id: "kb-42" }] } }
+        }
+      ]
+    }
+  );
+  assert.equal(fetchBodies[0].stream, false, "knowledge files must disable streaming for Open WebUI");
+  assert.deepEqual(fetchBodies[0].files, [{ type: "collection", id: "kb-42" }]);
+  const chunks = posted.filter((m) => m.type === "CHUNK").map((m) => m.content);
+  assert.ok(chunks.includes("Knowledge answer"), `expected message content chunk, got ${JSON.stringify(posted)}`);
+  assert.equal(posted[posted.length - 1].type, "DONE");
+  assert.equal(posted.some((m) => m.type === "ERROR"), false);
+});
+
+test("Open WebUI without files keeps stream:true with HTTP/Receiving statuses and multi-chunk SSE", async () => {
+  const sse = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "Hello " } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "world" } }] })}\n\n`,
+    "data: [DONE]\n\n"
+  ];
+  const { posted, fetchBodies } = await runOpenWebUiChat(
+    () =>
+      makeStreamResponse(sse, {
+        status: 200,
+        headers: { get: (name) => (name === "content-type" ? "text/event-stream" : "") }
+      }),
+    undefined,
+    { data: [{ id: "test-model", name: "Test Model" }] }
+  );
+  assert.equal(fetchBodies[0].stream, true, "standard Open WebUI models must stay stream:true");
+  assert.equal("files" in fetchBodies[0], false);
+  const statuses = posted.filter((m) => m.type === "STATUS").map((m) => m.status);
+  const httpStatus = statuses.find((s) => s.startsWith("HTTP 200 ("));
+  assert.ok(httpStatus, `expected an HTTP reading-response STATUS, got ${JSON.stringify(statuses)}`);
+  assert.match(httpStatus, / — reading response\.\.\.$/);
+  assert.ok(
+    statuses.some((s) => /^Receiving stream \(\d+ chunks, \d+ chars\)\.\.\.$/.test(s)),
+    `expected a Receiving stream STATUS, got ${JSON.stringify(statuses)}`
+  );
+  const chunks = posted.filter((m) => m.type === "CHUNK").map((m) => m.content);
+  assert.equal(chunks.join(""), "Hello world", `expected streamed deltas to concatenate, got ${JSON.stringify(chunks)}`);
+  assert.equal(posted[posted.length - 1].type, "DONE");
+});
+
+test("Open WebUI posts elapsed-time Waiting for STATUS updates while awaiting fetch", async () => {
+  const { posted } = await runOpenWebUiChat(
+    async () => {
+      // Simulate long RAG + GPU inference: HTTP headers arrive late.
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      return makeStreamResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Hi" } }] })}\n\n`,
+        "data: [DONE]\n\n"
+      ]);
+    },
+    undefined,
+    { data: [{ id: "test-model", name: "Test Model" }] }
+  );
+  const statuses = posted.filter((m) => m.type === "STATUS").map((m) => m.status);
+  assert.ok(
+    statuses.some((s) => /Waiting for Open WebUI response \(\d+s\)\.\.\./.test(s)),
+    `expected an elapsed-time Waiting for STATUS while awaiting fetch, got ${JSON.stringify(statuses)}`
+  );
 });

@@ -10,6 +10,7 @@ function startMockServers() {
   return new Promise((resolve) => {
     const capturedRequests = [];
     let slowStreamMode = false;
+    let delayedStreamMs = 0;
 
     const aiServer = http.createServer((req, res) => {
       res.setHeader("Access-Control-Allow-Origin", "*");
@@ -33,6 +34,25 @@ function startMockServers() {
         req.on("data", (chunk) => { raw += chunk; });
         req.on("end", () => {
           try { capturedRequests.push(JSON.parse(raw)); } catch {}
+          if (delayedStreamMs > 0) {
+            setTimeout(() => {
+              if (res.writableEnded) return;
+              res.writeHead(200, {
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive"
+              });
+              res.write('data: {"choices":[{"delta":{"content":"First streamed chunk "}}]}\n\n');
+              setTimeout(() => {
+                if (res.writableEnded) return;
+                res.write('data: {"choices":[{"delta":{"content":"and second streamed chunk."}}]}\n\n');
+                res.write("data: [DONE]\n\n");
+                res.end();
+              }, 300);
+            }, delayedStreamMs);
+            return;
+          }
+
           res.writeHead(200, {
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache",
@@ -79,6 +99,7 @@ function startMockServers() {
           webUrl: `http://127.0.0.1:${webPort}/notice`,
           capturedRequests,
           setSlowStream: (val) => { slowStreamMode = val; },
+          setDelayedStream: (ms) => { delayedStreamMs = Number(ms) || 0; },
           close: () => {
             aiServer.close();
             webServer.close();
@@ -147,8 +168,8 @@ test.describe("Local AI Sidebar Full Functional Suite", () => {
       await sidebar.locator("#refresh-page-btn").click();
       await expect(sidebar.locator("#page-status")).toContainText("Shadow Villas HOA Notice");
 
-      // 3. PROMPT CHIP + SSE STREAMING TABLE + PAGE CONTEXT INCLUDED
-      await sidebar.locator(".prompt-chip").first().click();
+      // 3. QUICK ACTION + SSE STREAMING TABLE + PAGE CONTEXT INCLUDED
+      await sidebar.locator("#btn-summarize").click();
       await expect(sidebar.locator("#chat-messages table")).toBeVisible();
       await expect(sidebar.locator("#chat-messages td").last()).toHaveText("Verified");
 
@@ -307,6 +328,51 @@ test.describe("Local AI Sidebar Full Functional Suite", () => {
       await restrictedTab.bringToFront();
       await sidebar.locator("#refresh-page-btn").click();
       await expect(sidebar.locator("#page-status")).toHaveText("Cannot read browser system pages.");
+    } finally {
+      await context.close();
+      env.close();
+    }
+  });
+
+  test("Covers live waiting ticker, receiving SSE stream chunks, and completion unlock", async () => {
+    test.setTimeout(90000);
+    const env = await startMockServers();
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-ai-stream-"));
+
+    const context = await chromium.launchPersistentContext(userDataDir, {
+      headless: false,
+      args: [
+        `--disable-extensions-except=${EXTENSION_PATH}`,
+        `--load-extension=${EXTENSION_PATH}`
+      ]
+    });
+
+    try {
+      let [sw] = context.serviceWorkers();
+      if (!sw) sw = await context.waitForEvent("serviceworker", { timeout: 15000 });
+      const extId = sw.url().split("/")[2];
+
+      const sidebar = await context.newPage();
+      await sidebar.goto(`chrome-extension://${extId}/sidebar/sidebar.html`);
+      await sidebar.evaluate(async (url) => {
+        await chrome.storage.local.set({ provider: "lmstudio", baseUrl: url, model: "qwen3-30b-mock" });
+      }, env.aiBaseUrl);
+      await sidebar.reload();
+      await expect(sidebar.locator("#model-select")).toContainText("qwen3-30b-mock");
+      await sidebar.selectOption("#model-select", "qwen3-30b-mock");
+
+      env.setDelayedStream(2500);
+      await sidebar.locator("#include-page-toggle").uncheck();
+
+      await sidebar.fill("#user-input", "Stream delayed");
+      await sidebar.click("#send-btn");
+
+      const assistant = sidebar.locator("#chat-messages .message.assistant");
+      await expect(assistant).toContainText("Waiting for", { timeout: 5000 });
+      await expect(assistant).toContainText("First streamed chunk", { timeout: 10000 });
+      await expect(assistant).toContainText("First streamed chunk and second streamed chunk.", { timeout: 10000 });
+      await expect(sidebar.locator("#send-btn")).toBeVisible();
+      await expect(sidebar.locator("#send-btn")).toBeEnabled();
     } finally {
       await context.close();
       env.close();
