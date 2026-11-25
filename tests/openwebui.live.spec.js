@@ -6,6 +6,8 @@ const path = require("path");
 const EXTENSION_PATH = path.resolve(__dirname, "..");
 
 test("Open WebUI live E2E round-trip", async () => {
+  test.setTimeout(120000);
+
   test.skip(
     !process.env.OPENWEBUI_API_KEY,
     "Set OPENWEBUI_API_KEY to run live Open WebUI E2E test"
@@ -36,37 +38,69 @@ test("Open WebUI live E2E round-trip", async () => {
       `chrome-extension://${extId}/options/options.html`
     );
 
-    await optionsPage.click('[data-provider="openwebui"]');
-    await optionsPage.selectOption("#provider", "openwebui");
-    await optionsPage.fill(
-      "#baseUrl",
-      process.env.OPENWEBUI_URL || "http://localhost:3000/api"
-    );
-    await optionsPage.fill("#api-key", process.env.OPENWEBUI_API_KEY);
-
-    // Re-check the connection with the values just entered, then fail fast
-    // if Open WebUI is not reachable, surfacing the live #server-status text.
-    await optionsPage.click("#refresh-models-btn");
     const serverStatus = optionsPage.locator("#server-status");
-    await serverStatus.waitFor({ state: "visible", timeout: 15000 });
-    await expect(serverStatus).not.toHaveText("Checking server...", {
-      timeout: 30000
-    });
-    const statusText = (await serverStatus.textContent() || "").trim();
-    const statusClass = await serverStatus.getAttribute("class") || "";
-    if (/\bis-error\b/.test(statusClass) || statusText === "Server not reachable") {
-      const detail = (await serverStatus.getAttribute("title")) || "";
+
+    async function readServerStatus() {
+      try {
+        return (await serverStatus.textContent() || "").trim();
+      } catch {
+        return "(unavailable)";
+      }
+    }
+
+    async function failOptions(label, cause) {
+      const statusText = await readServerStatus();
+      let statusClass = "";
+      try {
+        statusClass = (await serverStatus.getAttribute("class")) || "";
+      } catch {
+        /* ignore */
+      }
       throw new Error(
-        `Open WebUI is not reachable: ${statusText}${
-          detail ? ` — ${detail}` : ""
-        }`
+        `Open WebUI options setup failed at: ${label} (${cause.message}). ` +
+        `#server-status text: ${JSON.stringify(statusText)} (class: ${statusClass})`
       );
     }
 
-    await optionsPage.click('button[type="submit"]');
-    await expect(
-      optionsPage.locator("#status-msg")
-    ).toHaveText("Settings saved.", { timeout: 10000 });
+    try {
+      await optionsPage.click('[data-provider="openwebui"]', {
+        timeout: 10000
+      });
+      await optionsPage.selectOption("#provider", "openwebui", {
+        timeout: 10000
+      });
+      await optionsPage.fill(
+        "#baseUrl",
+        process.env.OPENWEBUI_URL || "http://localhost:3000/api",
+        { timeout: 10000 }
+      );
+      await optionsPage.fill("#api-key", process.env.OPENWEBUI_API_KEY, {
+        timeout: 10000
+      });
+
+      await optionsPage.click("#refresh-models-btn", { timeout: 10000 });
+      await serverStatus.waitFor({ state: "visible", timeout: 10000 });
+      await expect(serverStatus).not.toHaveText("Checking server...", {
+        timeout: 10000
+      });
+      const statusText = (await serverStatus.textContent() || "").trim();
+      const statusClass = await serverStatus.getAttribute("class") || "";
+      if (/\bis-error\b/.test(statusClass) || statusText === "Server not reachable") {
+        const detail = (await serverStatus.getAttribute("title")) || "";
+        throw new Error(
+          `Open WebUI is not reachable: ${statusText}${
+            detail ? ` — ${detail}` : ""
+          }`
+        );
+      }
+
+      await optionsPage.click('button[type="submit"]', { timeout: 10000 });
+      await expect(
+        optionsPage.locator("#status-msg")
+      ).toHaveText("Settings saved.", { timeout: 10000 });
+    } catch (err) {
+      await failOptions("options setup", err);
+    }
 
     // --- Sidebar page: send a message and assert an assistant reply ---
     const sidebarPage = await context.newPage();
@@ -74,22 +108,54 @@ test("Open WebUI live E2E round-trip", async () => {
       `chrome-extension://${extId}/sidebar/sidebar.html`
     );
 
+    async function readModelOptions() {
+      try {
+        return await sidebarPage.locator("#model-select option").evaluateAll(
+          (els) => els.map((el) => el.value),
+          { timeout: 10000 }
+        );
+      } catch {
+        return ["<unavailable>"];
+      }
+    }
+
     await expect(
       sidebarPage.locator("#sidebar-provider-select")
-    ).toHaveValue("openwebui");
+    ).toHaveValue("openwebui", { timeout: 10000 });
 
     const modelSelect = sidebarPage.locator("#model-select");
     let modelValue = process.env.OPENWEBUI_MODEL;
     if (!modelValue) {
-      const nonEmptyOptions = modelSelect.locator(
-        "option:not([value=''])"
-      );
-      if ((await nonEmptyOptions.count()) > 0) {
-        modelValue = await nonEmptyOptions.first().evaluate((el) => el.value);
+      try {
+        const nonEmptyOptions = modelSelect.locator(
+          "option:not([value=''])"
+        );
+        if ((await nonEmptyOptions.count()) > 0) {
+          modelValue = await nonEmptyOptions.first().evaluate(
+            (el) => el.value,
+            { timeout: 10000 }
+          );
+        }
+      } catch (err) {
+        const options = await readModelOptions();
+        throw new Error(
+          `Model selection failed: could not read #model-select options (${err.message}). ` +
+          `#model-select options: ${JSON.stringify(options)}`
+        );
       }
     }
     if (modelValue) {
-      await modelSelect.selectOption(modelValue);
+      try {
+        await modelSelect.selectOption(modelValue, { timeout: 10000 });
+      } catch (err) {
+        const options = await readModelOptions();
+        throw new Error(
+          `Model selection failed: could not select model ${JSON.stringify(
+            modelValue
+          )} in #model-select (${err.message}). ` +
+          `#model-select options: ${JSON.stringify(options)}`
+        );
+      }
     }
 
     const includePageToggle = sidebarPage.locator("#include-page-toggle");
@@ -100,8 +166,10 @@ test("Open WebUI live E2E round-trip", async () => {
       await includePageToggle.uncheck();
     }
 
-    await sidebarPage.fill("#user-input", "Reply with the single word: OK");
-    await sidebarPage.click("#send-btn");
+    await sidebarPage.fill("#user-input", "Reply with the single word: OK", {
+      timeout: 10000
+    });
+    await sidebarPage.click("#send-btn", { timeout: 10000 });
 
     const assistantBubble = sidebarPage.locator(
       "#chat-messages .message.assistant"
@@ -111,7 +179,9 @@ test("Open WebUI live E2E round-trip", async () => {
     let capturedText = "";
     try {
       // Wait until the assistant bubble stops showing a transient placeholder
-      // ("Thinking..." / connection status) so a stall surfaces as a timeout.
+      // ("Thinking..." / "Connecting to..." / "Waiting for..." / "HTTP ..." /
+      // "Receiving stream...") so a stall surfaces as a 90s timeout with the
+      // live bubble text attached.
       await sidebarPage.waitForFunction(() => {
         const bubbles = document.querySelectorAll(
           "#chat-messages .message.assistant"
@@ -121,9 +191,11 @@ test("Open WebUI live E2E round-trip", async () => {
         const text = (last.textContent || "").trim();
         return (
           text.length > 0 &&
-          !/^(Thinking\.\.\.|Working\.\.\.|Connecting to\b)/i.test(text)
+          !/^(Thinking\.\.\.|Working\.\.\.|Connecting to\b|Waiting for\b|HTTP \d+\b|Receiving stream\b)/i.test(
+            text
+          )
         );
-      }, { timeout: 45000 });
+      }, { timeout: 90000 });
 
       capturedText = (await assistantBubble.textContent()) || "";
 
@@ -134,11 +206,12 @@ test("Open WebUI live E2E round-trip", async () => {
       }
       expect(capturedText.trim()).not.toBe("");
     } catch (err) {
+      const liveText = (await assistantBubble.textContent() || "").trim();
       throw new Error(
-        `Assistant message did not render non-empty text within 45s. ` +
-        `Captured assistant bubble/status text: ${JSON.stringify(
-          capturedText.trim()
-        )}. ` +
+        `Assistant message did not render non-empty text within 90s. ` +
+        `Live #chat-messages .message.assistant bubble text: ${JSON.stringify(
+          liveText
+        )} (e.g. "Connecting to...", "Waiting for...", "Receiving stream...", "Thinking..."). ` +
         `Underlying error: ${err.message}`
       );
     }

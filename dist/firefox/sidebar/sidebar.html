@@ -8,7 +8,13 @@
 <body>
   <header class="top-bar">
     <span class="brand">Local AI</span>
-    <span id="provider-badge" class="provider-badge" title="Active provider">LM Studio</span>
+    <select id="sidebar-provider-select" class="header-pill-select" aria-label="Active Provider">
+      <option value="lmstudio">LM Studio</option>
+      <option value="ollama">Ollama</option>
+      <option value="openwebui">Open WebUI</option>
+      <option value="custom">Custom</option>
+    </select>
+    <span id="provider-badge" class="provider-badge" hidden aria-hidden="true">LM Studio</span>
     <select id="model-select"><option value="">Auto Model</option></select>
     <div class="header-actions">
       <button type="button" id="new-chat-btn" title="New Chat">
@@ -31,11 +37,7 @@
   <main id="chat-messages">
     <div id="welcome-state">
       <h2>Hi, how can I help?</h2>
-      <div class="chips">
-        <button type="button" class="prompt-chip">Summarize this page</button>
-        <button type="button" class="prompt-chip">Key takeaways</button>
-        <button type="button" class="prompt-chip">Explain simply</button>
-      </div>
+      <p class="welcome-subtitle">Ask about this page, summarize an email thread, or draft a reply.</p>
     </div>
   </main>
 
@@ -44,6 +46,7 @@
     <div id="quick-actions" class="quick-actions">
       <button id="btn-summarize" type="button" class="quick-chip">Summarize</button>
       <button id="btn-draft-reply" type="button" class="quick-chip">Draft Reply</button>
+      <button id="btn-key-takeaways" type="button" class="quick-chip">Key Takeaways</button>
     </div>
     <textarea id="user-input" rows="2" placeholder="Ask Local AI..."></textarea>
     <input type="file" id="file-input" multiple accept=".pdf,.docx,.txt,.md,.csv,.json,.js,.ts,.py,.html,.css,.sql,.log,image/*" hidden>

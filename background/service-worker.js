@@ -1,6 +1,6 @@
 const extApi = globalThis.browser || globalThis.chrome;
 
-const CHAT_STREAM_STALL_MS = 120000;
+const CHAT_STREAM_STALL_MS = 300000;
 
 function initSidePanel() {
   if (extApi?.sidePanel?.setOptions) {
@@ -42,11 +42,15 @@ function normalizeBaseUrl(rawUrl) {
 }
 
 // Open WebUI serves its native chat/completions endpoints under /api (not /api/v1).
+// Also detect Open WebUI on its default port 3000 when the user omitted /api
+// (which normalizeBaseUrl turns into /v1), without matching LM Studio or Ollama.
 function isOpenWebUiUrl(baseUrl) {
   try {
     const url = new URL(String(baseUrl || ""));
     const p = url.pathname.replace(/\/+$/, "") || "/";
-    return p === "/api" || p.endsWith("/api");
+    if (p === "/api" || p.endsWith("/api")) return true;
+    if (url.port === "3000" && (p === "/" || p === "/v1")) return true;
+    return false;
   } catch {
     return false;
   }
@@ -280,6 +284,14 @@ extApi?.runtime.onConnect.addListener((port) => {
     // Stall diagnostics are armed before the read loop and re-armed on every
     // chunk; they abort the fetch and post an ERROR when no bytes arrive
     // within CHAT_STREAM_STALL_MS.
+    let baseUrl = "";
+    let waitTicker = null;
+    const clearWaitTicker = () => {
+      if (waitTicker) {
+        clearInterval(waitTicker);
+        waitTicker = null;
+      }
+    };
     let stallTimer = null;
     const clearStallTimer = () => {
       if (stallTimer) {
@@ -301,7 +313,7 @@ extApi?.runtime.onConnect.addListener((port) => {
 
     try {
       const settings = await getSettings();
-      const baseUrl = normalizeBaseUrl(settings.baseUrl);
+      baseUrl = normalizeBaseUrl(settings.baseUrl);
 
       let requestedModel =
         getModelId(msg.modelOverride) ||
@@ -345,7 +357,7 @@ extApi?.runtime.onConnect.addListener((port) => {
         }
       }
 
-      const requestBody = { model, messages: fullMessages, stream: true };
+      const requestBody = { model, messages: fullMessages, stream: true, max_tokens: 2048 };
       const meta = modelCatalog.get(model);
       const knowledge = Array.isArray(meta?.knowledge) ? meta.knowledge : null;
       const files = normalizeKnowledgeFiles(knowledge);
@@ -356,21 +368,14 @@ extApi?.runtime.onConnect.addListener((port) => {
       // Open WebUI returns a single JSON response (no SSE) when knowledge
       // files are attached. Disable streaming so long RAG + GPU inference
       // completes as one response instead of hanging on an open SSE stream.
-      if (isOpenWebUiUrl(baseUrl) && requestBody.files) {
+      if ((settings.provider === "openwebui" || isOpenWebUiUrl(baseUrl)) && requestBody.files) {
         requestBody.stream = false;
       }
 
       // Keep the MV3 service worker port alive while the server spins up.
       // RAG retrieval + GPU inference can take minutes before HTTP headers
       // arrive, so post an elapsed-time STATUS every second.
-      let waitTicker = null;
       const waitStartedAt = Date.now();
-      const clearWaitTicker = () => {
-        if (waitTicker) {
-          clearInterval(waitTicker);
-          waitTicker = null;
-        }
-      };
       const postWaitStatus = () => {
         const elapsed = Math.floor((Date.now() - waitStartedAt) / 1000);
         port.postMessage({
@@ -553,21 +558,37 @@ extApi?.runtime.onConnect.addListener((port) => {
       if (!finalText.trim()) {
         // 200 OK but nothing visible: report the diagnostic details so the
         // user can see what came back instead of a blank bubble.
+        // Extract non-standard Open WebUI JSON fields for debugging.
+        let detail = "", apiError = "", choicesText = "", choicesDeltaText = "";
+        try {
+          const parsed = JSON.parse(rawBodyText);
+          const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : {};
+          const message = choice.message || choice.delta || {};
+          choicesText = extractContentText(message.content);
+          choicesDeltaText = extractContentText(choice.text || choice.delta?.text || "");
+          detail = extractContentText(parsed.detail || parsed.error?.message || "");
+          apiError = extractContentText(parsed.error?.message || "");
+        } catch {
+          // Not JSON; keep defaults empty.
+        }
         const contentType = String(response.headers?.get?.("content-type") || "unknown");
         const rawPreview = rawBodyText.slice(0, 200);
+        const elapsedSecs = Math.floor((Date.now() - waitStartedAt) / 1000);
         port.postMessage({
           type: "ERROR",
-          error: `Empty response from model (0 tokens returned); HTTP ${response.status}; Content-Type: ${contentType}; chunks: ${chunkCount}; raw: "${rawPreview}"`
+          error: `Empty response from model (0 tokens returned); HTTP ${response.status}; Content-Type: ${contentType}; chunks: ${chunkCount}; elapsed(s): ${elapsedSecs}; detail: "${detail}"; apiError: "${apiError}"; choices.content: "${choicesText}"; choices.delta.text: "${choicesDeltaText}"; raw: "${rawPreview}"`
         });
         return;
       }
 
       port.postMessage({ type: "DONE" });
     } catch (err) {
-      clearStallTimer();
       if (err.name !== "AbortError") {
         port.postMessage({ type: "ERROR", error: err.message || "Connection failed." });
       }
+    } finally {
+      clearWaitTicker();
+      clearStallTimer();
     }
   });
 });
@@ -586,6 +607,7 @@ if (typeof module !== "undefined") {
     extractChunkText,
     normalizeKnowledgeFiles,
     processThinkBlocks,
-    isOpenWebUiUrl
+    isOpenWebUiUrl,
+    CHAT_STREAM_STALL_MS
   };
 }

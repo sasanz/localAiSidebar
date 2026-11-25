@@ -1720,3 +1720,80 @@ test("Open WebUI posts elapsed-time Waiting for STATUS updates while awaiting fe
     `expected an elapsed-time Waiting for STATUS while awaiting fetch, got ${JSON.stringify(statuses)}`
   );
 });
+
+// ---------------------------------------------------------------------------
+// Cycle 12: New checks for max_tokens, stall threshold, URL detection, and detail error fields
+// ---------------------------------------------------------------------------
+
+test("default max_tokens 2048 is included in /chat/completions payload", async () => {
+  const { fetchBodies } = await runOpenWebUiChat(() =>
+    makeStreamResponse([
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\n`,
+      "data: [DONE]\n\n"
+    ])
+  );
+  const body = fetchBodies[0];
+  assert.ok(body, "fetch should have been called");
+  assert.equal(body.max_tokens, 2048, `expected max_tokens=2048 in payload, got ${JSON.stringify(body)}`);
+});
+
+test("CHAT_STREAM_STALL_MS is at least 300000 ms", () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  try {
+    delete require.cache[swPath];
+    const sw = require("../background/service-worker.js");
+    assert.ok(sw.CHAT_STREAM_STALL_MS >= 300000, `CHAT_STREAM_STALL_MS should be >= 300000, got ${sw.CHAT_STREAM_STALL_MS}`);
+  } finally {
+    delete require.cache[swPath];
+  }
+});
+
+test("isOpenWebUiUrl detects Open WebUI URLs without misclassifying LM Studio or Ollama", () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  try {
+    delete require.cache[swPath];
+    const { isOpenWebUiUrl } = require("../background/service-worker.js");
+    assert.equal(isOpenWebUiUrl("http://localhost:3000/api"), true);
+    assert.equal(isOpenWebUiUrl("http://localhost:3000/v1"), true);
+    assert.equal(isOpenWebUiUrl("http://localhost:3000"), true);
+    assert.equal(isOpenWebUiUrl("https://chat.example.com/api"), true);
+    assert.equal(isOpenWebUiUrl("http://127.0.0.1:1234/v1"), false);
+    assert.equal(isOpenWebUiUrl("http://127.0.0.1:11434/v1"), false);
+    assert.equal(isOpenWebUiUrl("http://127.0.0.1:8080/v1"), false);
+  } finally {
+    delete require.cache[swPath];
+  }
+});
+
+test("non-standard error/detail fields surface as ERROR message instead of blank bubble", async () => {
+  const jsonStr = JSON.stringify({
+    choices: [
+      {
+        message: {
+          role: "assistant",
+          // Empty content triggers the empty-response diagnostic path while
+          // preserving the raw JSON `detail` field in the error message.
+          content: ""
+        }
+      }
+    ],
+    detail: "Rate limit exceeded, please try again later."
+  });
+
+  const { posted } = await runOpenWebUiChat(() =>
+    makeStreamResponse([jsonStr], {
+      status: 200,
+      headers: { get: (name) => (name === "content-type" ? "application/json" : "") }
+    })
+  );
+
+  const errors = posted.filter((m) => m.type === "ERROR");
+  assert.ok(errors.length > 0, `expected an ERROR message, got ${JSON.stringify(posted)}`);
+  const detailError = errors.find((m) => m.error && m.error.includes("detail"));
+  assert.ok(detailError, `expected ERROR to contain "detail", got ${JSON.stringify(errors)}`);
+  assert.match(
+    detailError.error,
+    /Rate limit exceeded/,
+    `expected error message to contain "Rate limit exceeded", got ${detailError.error}`
+  );
+});
