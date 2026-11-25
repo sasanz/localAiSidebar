@@ -451,7 +451,7 @@ test("service worker handles page context and ai-stream chat errors with context
     assert.deepEqual(posted[0], { type: "MODEL", model: "test-model" });
     assert.equal(posted[1].type, "ERROR");
     assert.match(posted[1].error, /HTTP 500: Server failure/);
-    assert.match(posted[1].error, /\(model: "test-model"\)/);
+    assert.match(posted[1].error, /\(model: "test-model", base_model: "none"\)/);
     assert.equal(fetchBody.messages[0].role, "system");
     assert.equal(fetchBody.messages[0].content.includes("Content:\n12345"), true);
     assert.equal(fetchBody.messages[0].content.includes("1234567890"), false);
@@ -1330,10 +1330,95 @@ test("chat HTTP 400 error includes resolved model id for debugging", async () =>
     assert.equal(posted[1].type, "ERROR");
     assert.match(posted[1].error, /HTTP 400/);
     assert.match(posted[1].error, /Model not found/);
-    assert.match(posted[1].error, /\(model: "custom-workspace-model"\)/);
+    assert.match(posted[1].error, /\(model: "custom-workspace-model", base_model: "none"\)/);
   } finally {
     delete require.cache[swPath];
     globalThis.chrome = prevChrome;
     globalThis.fetch = prevFetch;
+  }
+});
+
+test("Open WebUI 400 Model not found retries the workspace base model with system prompt and knowledge", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  const chatBodies = [];
+  const posted = [];
+
+  try {
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "",
+            model: "",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+
+    globalThis.fetch = async (url, options) => {
+      if (String(url).endsWith("/models")) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [
+              {
+                id: "custom-workspace-model",
+                name: "Custom Workspace Model",
+                base_model_id: "base-chat-model",
+                info: {
+                  params: { system: "Workspace system prompt" },
+                  meta: { knowledge: [{ id: "kb-1" }] }
+                }
+              }
+            ]
+          })
+        };
+      }
+      chatBodies.push(JSON.parse(options.body));
+      if (chatBodies.length === 1) {
+        return { ok: false, status: 400, text: async () => '{"detail":"Model not found"}' };
+      }
+      return {
+        ok: true,
+        body: { getReader: () => ({ read: async () => ({ value: undefined, done: true }) }) }
+      };
+    };
+
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: (msg) => posted.push(msg)
+    };
+    onConnect(port);
+    await port.handler({ action: "CHAT", messages: [{ role: "user", content: "hi" }] });
+
+    assert.equal(chatBodies.length, 2);
+    assert.equal(chatBodies[0].model, "custom-workspace-model");
+    assert.equal(chatBodies[1].model, "base-chat-model");
+    assert.ok(
+      chatBodies[1].messages.some((m) => m.content === "Workspace system prompt"),
+      "retry must include the workspace system prompt"
+    );
+    assert.deepEqual(chatBodies[1].files, [{ id: "kb-1" }]);
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
   }
 });

@@ -86,6 +86,8 @@ function cacheModelMetadata(entry) {
   modelCatalog.set(model.id, {
     id: model.id,
     name: model.name,
+    baseModelId: String(entry?.base_model_id || entry?.info?.base_model_id || "").trim(),
+    systemPrompt: String(entry?.info?.params?.system || entry?.params?.system || "").trim(),
     knowledge: extractKnowledge(entry)
   });
   return model;
@@ -241,16 +243,42 @@ extApi?.runtime.onConnect.addListener((port) => {
         requestBody.files = knowledge;
       }
 
-      const response = await fetch(`${baseUrl}/chat/completions`, {
+      let response = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
         headers: buildAuthHeaders(settings.apiKey),
         body: JSON.stringify(requestBody),
         signal: controller.signal
       });
 
+      // Open WebUI workspace models can be listed while their base model is not
+      // loaded. When the server says "Model not found" and we know the
+      // workspace's base model, retry once against it with the workspace
+      // system prompt and knowledge attached.
+      if (!response.ok && response.status === 400) {
+        const firstError = await response.text();
+        if (firstError.includes("Model not found") && meta?.baseModelId) {
+          const retryBody = { ...requestBody, model: meta.baseModelId };
+          if (meta.systemPrompt && !requestBody.messages.some((m) => m?.content === meta.systemPrompt)) {
+            retryBody.messages = [{ role: "system", content: meta.systemPrompt }, ...requestBody.messages];
+          }
+          if (Array.isArray(meta.knowledge) && meta.knowledge.length > 0) {
+            retryBody.files = meta.knowledge;
+          }
+          response = await fetch(`${baseUrl}/chat/completions`, {
+            method: "POST",
+            headers: buildAuthHeaders(settings.apiKey),
+            body: JSON.stringify(retryBody),
+            signal: controller.signal
+          });
+        }
+      }
+
       if (!response.ok) {
         const errText = await response.text();
-        port.postMessage({ type: "ERROR", error: `HTTP ${response.status}: ${errText} (model: "${model}")` });
+        port.postMessage({
+          type: "ERROR",
+          error: `HTTP ${response.status}: ${errText} (model: "${model}", base_model: "${meta?.baseModelId || "none"}")`
+        });
         return;
       }
 
