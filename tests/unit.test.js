@@ -1487,6 +1487,9 @@ async function runOpenWebUiChat(responseFactory, messages, modelsPayload) {
       if (String(url).endsWith("/models")) {
         return { ok: true, json: async () => (modelsPayload || { data: [{ id: "test-model", name: "Test Model" }] }) };
       }
+      if (String(url).includes("/v1/chats")) {
+        return { ok: true, json: async () => ({ id: "mock-chat-id" }) };
+      }
       fetchBodies.push(JSON.parse(options.body));
       return responseFactory();
     };
@@ -2086,5 +2089,307 @@ test("sidebar Open WebUI mode omits Auto option, shows placeholder, and preserve
   } finally {
     globalThis.chrome = prevChrome;
     globalThis.document = prevDocument;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Cycle 14: Open WebUI web chat history persistence (/v1/chats/new & /v1/chats/<id>)
+// ---------------------------------------------------------------------------
+
+test("Open WebUI first turn persists chat via /v1/chats/new and emits OPENWEBUI_CHAT_ID", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  const posted = [];
+  const syncCalls = [];
+
+  try {
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "sk-history",
+            model: "shadow-villas-front-desk",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+
+    globalThis.fetch = async (url, options = {}) => {
+      const u = String(url);
+      if (u.endsWith("/models")) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [
+              {
+                id: "shadow-villas-front-desk",
+                name: "Shadow Villas Front Desk",
+                info: { base_model_id: "qwen3-14b" }
+              }
+            ]
+          })
+        };
+      }
+      if (u.endsWith("/chat/completions")) {
+        return makeStreamResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "Drafted reply." } }] })}\n\n`,
+          "data: [DONE]\n\n"
+        ]);
+      }
+      if (u.includes("/v1/chats")) {
+        syncCalls.push({ url: u, method: options.method, headers: options.headers, body: JSON.parse(options.body) });
+        return { ok: true, status: 200, json: async () => ({ id: "chat-uuid-1" }) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: (msg) => posted.push(msg)
+    };
+    onConnect(port);
+    await port.handler({
+      action: "CHAT",
+      modelOverride: "shadow-villas-front-desk",
+      messages: [{ role: "user", content: "Summarize the HOA rules" }],
+      openWebUiChatId: null
+    });
+
+    assert.equal(syncCalls.length, 1);
+    assert.equal(syncCalls[0].url, "http://localhost:3000/api/v1/chats/new");
+    assert.equal(syncCalls[0].method, "POST");
+    assert.equal(syncCalls[0].headers.Authorization, "Bearer sk-history");
+
+    const chat = syncCalls[0].body.chat;
+    assert.equal(chat.title, "Summarize the HOA rules");
+    assert.deepEqual(chat.models, ["shadow-villas-front-desk"]);
+    assert.equal(chat.messages.length, 2);
+    assert.equal(chat.messages[0].role, "user");
+    assert.equal(chat.messages[0].parentId, null);
+    assert.deepEqual(chat.messages[0].childrenIds, [chat.messages[1].id]);
+    assert.equal(chat.messages[1].role, "assistant");
+    assert.equal(chat.messages[1].content, "Drafted reply.");
+    assert.equal(chat.messages[1].parentId, chat.messages[0].id);
+    assert.equal(chat.history.currentId, chat.messages[1].id);
+    assert.equal(chat.history.messages[chat.messages[0].id].content, "Summarize the HOA rules");
+    assert.equal(chat.history.messages[chat.messages[1].id].content, "Drafted reply.");
+
+    const idMsgIdx = posted.findIndex((m) => m.type === "OPENWEBUI_CHAT_ID");
+    const doneIdx = posted.findIndex((m) => m.type === "DONE");
+    assert.ok(idMsgIdx >= 0, `expected OPENWEBUI_CHAT_ID in ${JSON.stringify(posted)}`);
+    assert.equal(posted[idMsgIdx].chatId, "chat-uuid-1");
+    assert.ok(doneIdx > idMsgIdx, "OPENWEBUI_CHAT_ID must be emitted before DONE");
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
+  }
+});
+
+test("Open WebUI follow-up turn updates existing chat via /v1/chats/<id>", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  const posted = [];
+  const syncCalls = [];
+
+  try {
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "sk-history",
+            model: "shadow-villas-president",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+
+    globalThis.fetch = async (url, options = {}) => {
+      const u = String(url);
+      if (u.endsWith("/models")) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [
+              {
+                id: "shadow-villas-president",
+                name: "Shadow Villas President",
+                info: { base_model_id: "qwen3-14b" }
+              }
+            ]
+          })
+        };
+      }
+      if (u.endsWith("/chat/completions")) {
+        return makeStreamResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "Second answer." } }] })}\n\n`,
+          "data: [DONE]\n\n"
+        ]);
+      }
+      if (u.includes("/v1/chats")) {
+        syncCalls.push({ url: u, method: options.method, body: JSON.parse(options.body) });
+        return { ok: true, status: 200, json: async () => ({ id: "chat-uuid-1" }) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: (msg) => posted.push(msg)
+    };
+    onConnect(port);
+    await port.handler({
+      action: "CHAT",
+      modelOverride: "shadow-villas-president",
+      openWebUiChatId: "chat-uuid-1",
+      messages: [
+        { role: "user", content: "First question" },
+        { role: "assistant", content: "First answer" },
+        { role: "user", content: "Second question" }
+      ]
+    });
+
+    assert.equal(syncCalls.length, 1);
+    assert.equal(syncCalls[0].url, "http://localhost:3000/api/v1/chats/chat-uuid-1");
+    assert.equal(syncCalls[0].method, "POST");
+    const chat = syncCalls[0].body.chat;
+    assert.equal(chat.messages.length, 4);
+    assert.equal(chat.messages[3].content, "Second answer.");
+    assert.equal(chat.messages[3].parentId, chat.messages[2].id);
+    assert.deepEqual(chat.messages[2].childrenIds, [chat.messages[3].id]);
+    assert.equal(chat.history.currentId, chat.messages[3].id);
+    assert.equal(posted.some((m) => m.type === "OPENWEBUI_CHAT_ID"), false);
+    assert.equal(posted[posted.length - 1].type, "DONE");
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
+  }
+});
+
+test("Open WebUI chat history sync failure logs warning without blocking DONE", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  const posted = [];
+  const warnings = [];
+  const prevWarn = console.warn;
+
+  try {
+    console.warn = (...args) => warnings.push(args.join(" "));
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "",
+            model: "shadow-villas-front-desk",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+
+    let failMode = "http500";
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/models")) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [{ id: "shadow-villas-front-desk", name: "Shadow Villas Front Desk", info: { base_model_id: "qwen3-14b" } }]
+          })
+        };
+      }
+      if (u.endsWith("/chat/completions")) {
+        return makeStreamResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "Answer still delivered." } }] })}\n\n`,
+          "data: [DONE]\n\n"
+        ]);
+      }
+      if (u.includes("/v1/chats")) {
+        if (failMode === "http500") return { ok: false, status: 500, json: async () => ({ detail: "DB error" }) };
+        throw new Error("Network failure");
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: (msg) => posted.push(msg)
+    };
+    onConnect(port);
+
+    // HTTP 500 on /v1/chats/new
+    await port.handler({
+      action: "CHAT",
+      modelOverride: "shadow-villas-front-desk",
+      messages: [{ role: "user", content: "Hi" }]
+    });
+    assert.equal(posted[posted.length - 1].type, "DONE");
+    assert.equal(posted.some((m) => m.type === "ERROR"), false);
+    assert.ok(warnings.some((w) => w.includes("HTTP 500")));
+
+    // Network throw on /v1/chats/new
+    posted.length = 0;
+    failMode = "throw";
+    await port.handler({
+      action: "CHAT",
+      modelOverride: "shadow-villas-front-desk",
+      messages: [{ role: "user", content: "Hi again" }]
+    });
+    assert.equal(posted[posted.length - 1].type, "DONE");
+    assert.equal(posted.some((m) => m.type === "ERROR"), false);
+    assert.ok(warnings.some((w) => w.includes("Network failure")));
+  } finally {
+    console.warn = prevWarn;
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
   }
 });

@@ -9,6 +9,8 @@ const EXTENSION_PATH = path.resolve(__dirname, "..");
 function startMockServers() {
   return new Promise((resolve) => {
     const capturedRequests = [];
+    const capturedChatSyncs = [];
+    let nextOpenWebUiChatSeq = 0;
     let slowStreamMode = false;
     let delayedStreamMs = 0;
     let openWebUiMode = "json"; // "json" | "hang"
@@ -75,6 +77,23 @@ function startMockServers() {
       if (req.url.endsWith("/models")) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ data: [{ id: "qwen3-30b-mock" }, { id: "gemma-4-mock" }] }));
+        return;
+      }
+
+      if (req.url === "/api/v1/chats/new" || req.url.startsWith("/api/v1/chats/")) {
+        let raw = "";
+        req.on("data", (chunk) => { raw += chunk; });
+        req.on("end", () => {
+          let body = null;
+          try { body = JSON.parse(raw); } catch {}
+          const isNew = req.url === "/api/v1/chats/new";
+          const chatId = isNew
+            ? `owui-chat-${++nextOpenWebUiChatSeq}`
+            : decodeURIComponent(req.url.slice("/api/v1/chats/".length));
+          capturedChatSyncs.push({ method: req.method, url: req.url, chatId, body });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: chatId, title: body?.chat?.title || "Chat" }));
+        });
         return;
       }
 
@@ -235,6 +254,7 @@ function startMockServers() {
           webUrl: `http://127.0.0.1:${webPort}/notice`,
           emailUrl: `http://127.0.0.1:${webPort}/email`,
           capturedRequests,
+          capturedChatSyncs,
           setSlowStream: (val) => { slowStreamMode = val; },
           setDelayedStream: (ms) => { delayedStreamMs = Number(ms) || 0; },
           setOpenWebUiMode: (mode) => { openWebUiMode = mode; },
@@ -720,6 +740,98 @@ test.describe("Local AI Sidebar Full Functional Suite", () => {
       // Confirm placeholder still does not revert to "Auto (...)" after MODEL event
       const firstOptionText = await sidebar.locator("#model-select option").first().textContent();
       expect(firstOptionText).toBe("Select a WebUI model…");
+    } finally {
+      await context.close();
+      env.close();
+    }
+  });
+
+  test("Covers Open WebUI web chat history persistence across multi-turn updates and New Chat (+) reset", async () => {
+    test.setTimeout(90000);
+    const env = await startMockServers();
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-ai-owui-history-"));
+
+    const context = await chromium.launchPersistentContext(userDataDir, {
+      headless: false,
+      args: [
+        `--disable-extensions-except=${EXTENSION_PATH}`,
+        `--load-extension=${EXTENSION_PATH}`
+      ]
+    });
+
+    try {
+      let [sw] = context.serviceWorkers();
+      if (!sw) sw = await context.waitForEvent("serviceworker", { timeout: 15000 });
+      const extId = sw.url().split("/")[2];
+
+      const sidebar = await context.newPage();
+      await sidebar.goto(`chrome-extension://${extId}/sidebar/sidebar.html`);
+      await sidebar.evaluate(async (url) => {
+        await chrome.storage.local.set({
+          provider: "openwebui",
+          baseUrl: url,
+          model: "shadow-villas-president",
+          defaultModel: "shadow-villas-president",
+          selectedModel: "shadow-villas-president",
+          providers: {
+            openwebui: { baseUrl: url, apiKey: "sk-e2e", defaultModel: "shadow-villas-president" }
+          }
+        });
+      }, env.openWebUiBaseUrl);
+      await sidebar.reload();
+
+      await expect(sidebar.locator("#sidebar-provider-select")).toHaveValue("openwebui");
+      await expect(sidebar.locator("#model-select")).toHaveValue("shadow-villas-president");
+      await sidebar.locator("#include-page-toggle").uncheck();
+
+      env.setOpenWebUiMode("json");
+      env.setOpenWebUiDelay(100);
+
+      // Turn 1 -> creates new Open WebUI chat via /api/v1/chats/new
+      await sidebar.fill("#user-input", "First HOA board question");
+      await sidebar.click("#send-btn");
+      await expect(sidebar.locator("#chat-messages .message.assistant").last()).toContainText("Hi Ivette,", { timeout: 10000 });
+      await expect(sidebar.locator("#send-btn")).toBeVisible();
+
+      expect(env.capturedChatSyncs.length).toBe(1);
+      expect(env.capturedChatSyncs[0].url).toBe("/api/v1/chats/new");
+      expect(env.capturedChatSyncs[0].chatId).toBe("owui-chat-1");
+      const firstChat = env.capturedChatSyncs[0].body.chat;
+      expect(firstChat.title).toBe("First HOA board question");
+      expect(firstChat.models).toEqual(["shadow-villas-president"]);
+      expect(firstChat.messages.length).toBe(2);
+      expect(firstChat.history.currentId).toBe(firstChat.messages[1].id);
+      expect(firstChat.messages[1].parentId).toBe(firstChat.messages[0].id);
+
+      // Turn 2 -> updates existing chat via /api/v1/chats/owui-chat-1
+      await sidebar.fill("#user-input", "Second follow-up question");
+      await sidebar.click("#send-btn");
+      await expect(sidebar.locator("#chat-messages .message.assistant")).toHaveCount(2, { timeout: 10000 });
+      await expect(sidebar.locator("#chat-messages .message.assistant").last()).toContainText("Hi Ivette,", { timeout: 10000 });
+      await expect(sidebar.locator("#send-btn")).toBeVisible();
+
+      expect(env.capturedChatSyncs.length).toBe(2);
+      expect(env.capturedChatSyncs[1].url).toBe("/api/v1/chats/owui-chat-1");
+      const secondChat = env.capturedChatSyncs[1].body.chat;
+      expect(secondChat.messages.length).toBe(4);
+      expect(secondChat.messages[2].content).toBe("Second follow-up question");
+      expect(secondChat.messages[3].parentId).toBe(secondChat.messages[2].id);
+      expect(secondChat.history.currentId).toBe(secondChat.messages[3].id);
+
+      // Click New Chat (+) -> resets currentOpenWebUiChatId so next turn calls /api/v1/chats/new again
+      await sidebar.click("#new-chat-btn");
+      await expect(sidebar.locator("#chat-messages .message")).toHaveCount(0);
+
+      await sidebar.fill("#user-input", "Brand new conversation");
+      await sidebar.click("#send-btn");
+      await expect(sidebar.locator("#chat-messages .message.assistant").last()).toContainText("Hi Ivette,", { timeout: 10000 });
+      await expect(sidebar.locator("#send-btn")).toBeVisible();
+
+      expect(env.capturedChatSyncs.length).toBe(3);
+      expect(env.capturedChatSyncs[2].url).toBe("/api/v1/chats/new");
+      expect(env.capturedChatSyncs[2].chatId).toBe("owui-chat-2");
+      expect(env.capturedChatSyncs[2].body.chat.messages.length).toBe(2);
+      expect(env.capturedChatSyncs[2].body.chat.title).toBe("Brand new conversation");
     } finally {
       await context.close();
       env.close();

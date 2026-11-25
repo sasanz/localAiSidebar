@@ -41,6 +41,7 @@ let activeAssistantHasText = false;
 let currentProvider = "lmstudio";
 let currentBaseUrl = "";
 let suppressStorageReload = false;
+let currentOpenWebUiChatId = null;
 
 function escapeHtml(str) {
   return String(str)
@@ -270,6 +271,7 @@ async function refreshProviderStatus() {
 async function switchProvider(providerId) {
   const api = globalThis.browser || globalThis.chrome;
   const id = PROVIDER_DEFAULTS[providerId] ? providerId : "lmstudio";
+  currentOpenWebUiChatId = null;
   syncProviderUi(id);
 
   if (!api?.storage?.local?.get || !api?.storage?.local?.set) {
@@ -546,6 +548,8 @@ async function sendMessage(overrideText) {
       activeAssistantHasText = false;
       setStreamingState(false);
       port.disconnect();
+    } else if (msg.type === "OPENWEBUI_CHAT_ID" && msg.chatId) {
+      currentOpenWebUiChatId = String(msg.chatId);
     } else if (msg.type === "MODEL" && msg.model) {
       const selectEl = globalThis.document?.getElementById("model-select");
       if (selectEl?.options?.[0] && !isOpenWebUiActive()) {
@@ -565,7 +569,8 @@ async function sendMessage(overrideText) {
     action: "CHAT",
     messages: conversationHistory,
     pageContext: includePageToggle?.checked ? currentPageContext : null,
-    modelOverride: modelSelect?.value || ""
+    modelOverride: modelSelect?.value || "",
+    openWebUiChatId: currentOpenWebUiChatId
   });
 }
 
@@ -798,6 +803,7 @@ newChatBtn?.addEventListener("click", () => {
   setStreamingState(false);
   conversationHistory = [];
   pendingAttachments = [];
+  currentOpenWebUiChatId = null;
   renderAttachments();
   chatMessages?.querySelectorAll(".message").forEach((el) => el.remove());
   if (welcomeState) welcomeState.style.display = "flex";

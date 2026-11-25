@@ -67,6 +67,131 @@ function isOpenWebUiWorkspaceModel(entry) {
   return Boolean(String(entry.info?.base_model_id || entry.base_model_id || "").trim());
 }
 
+function getOpenWebUiApiRoot(baseUrl) {
+  const trimmed = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (/\/api$/i.test(trimmed)) return trimmed;
+  if (/\/v1$/i.test(trimmed)) return `${trimmed.slice(0, -3)}/api`;
+  return `${trimmed}/api`;
+}
+
+function generateChatMessageId(index) {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return `msg-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function buildOpenWebUiChatPayload({ model, modelName, messages, pageContext, openWebUiChatId }) {
+  const turns = Array.isArray(messages)
+    ? messages.filter((m) => m && (m.role === "user" || m.role === "assistant"))
+    : [];
+  const firstUserTurn = turns.find((m) => m.role === "user");
+  const firstUserText = extractContentText(firstUserTurn?.content).replace(/\s+/g, " ").trim();
+  const rawTitle = String(pageContext?.title || firstUserText || "Local AI Chat").trim();
+  const title = rawTitle.length > 60 ? `${rawTitle.slice(0, 57).trimEnd()}...` : rawTitle;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const historyMap = {};
+  const flatMessages = [];
+  let prevId = null;
+
+  for (let i = 0; i < turns.length; i++) {
+    const turn = turns[i];
+    const id = generateChatMessageId(i);
+    const isAssistant = turn.role === "assistant";
+    const textContent = extractContentText(turn.content);
+    const hasImage = Array.isArray(turn.content) && turn.content.some((p) => p?.type === "image_url");
+    const content = textContent || (hasImage ? "[Image attachment]" : "");
+    const node = {
+      id,
+      parentId: prevId,
+      childrenIds: [],
+      role: isAssistant ? "assistant" : "user",
+      content,
+      timestamp: nowSec + i
+    };
+    if (isAssistant) {
+      node.model = model;
+      node.modelName = modelName || model;
+      node.modelIdx = 0;
+      node.done = true;
+    } else {
+      node.models = [model];
+    }
+    if (prevId && historyMap[prevId]) {
+      historyMap[prevId].childrenIds.push(id);
+    }
+    historyMap[id] = node;
+    flatMessages.push(node);
+    prevId = id;
+  }
+
+  return {
+    chat: {
+      id: openWebUiChatId || "",
+      title,
+      models: [model],
+      messages: flatMessages,
+      history: {
+        messages: historyMap,
+        currentId: prevId
+      },
+      params: {},
+      timestamp: Date.now()
+    }
+  };
+}
+
+async function syncOpenWebUiChatHistory({
+  baseUrl,
+  apiKey,
+  model,
+  modelName,
+  messages,
+  pageContext,
+  openWebUiChatId,
+  timeoutMs = 5000
+}) {
+  let timer = null;
+  try {
+    const apiRoot = getOpenWebUiApiRoot(baseUrl);
+    const existingId = String(openWebUiChatId || "").trim();
+    const url = existingId
+      ? `${apiRoot}/v1/chats/${encodeURIComponent(existingId)}`
+      : `${apiRoot}/v1/chats/new`;
+    const payload = buildOpenWebUiChatPayload({
+      model,
+      modelName,
+      messages,
+      pageContext,
+      openWebUiChatId: existingId
+    });
+    const ac = new AbortController();
+    timer = setTimeout(() => {
+      try { ac.abort(); } catch { /* ignore */ }
+    }, timeoutMs);
+    timer?.unref?.();
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: buildAuthHeaders(apiKey, true),
+      body: JSON.stringify(payload),
+      signal: ac.signal
+    });
+    if (!res?.ok) {
+      console.warn(`Open WebUI chat history sync failed: HTTP ${res?.status || "unknown"} from ${url}`);
+      return null;
+    }
+    if (existingId) return existingId;
+    const data = typeof res.json === "function" ? await res.json() : null;
+    const newId = String(data?.id || "").trim();
+    return newId || null;
+  } catch (err) {
+    console.warn("Open WebUI chat history sync failed:", err?.message || err);
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function buildAuthHeaders(apiKey, includeContentType = true) {
   const headers = includeContentType ? { "Content-Type": "application/json" } : {};
   const key = String(apiKey || "").trim();
@@ -650,6 +775,21 @@ extApi?.runtime.onConnect.addListener((port) => {
         return;
       }
 
+      if (isOpenWebUiUrl(baseUrl) && finalText.trim()) {
+        const syncedChatId = await syncOpenWebUiChatHistory({
+          baseUrl,
+          apiKey: settings.apiKey,
+          model,
+          modelName: meta?.name || model,
+          messages: [...(msg.messages || []), { role: "assistant", content: finalText }],
+          pageContext: msg.pageContext || null,
+          openWebUiChatId: msg.openWebUiChatId || null
+        });
+        if (syncedChatId && !msg.openWebUiChatId) {
+          port.postMessage({ type: "OPENWEBUI_CHAT_ID", chatId: syncedChatId });
+        }
+      }
+
       port.postMessage({ type: "DONE" });
     } catch (err) {
       if (!timedOut && err.name !== "AbortError") {
@@ -678,6 +818,8 @@ if (typeof module !== "undefined") {
     processThinkBlocks,
     isOpenWebUiUrl,
     isOpenWebUiWorkspaceModel,
+    buildOpenWebUiChatPayload,
+    syncOpenWebUiChatHistory,
     CHAT_STREAM_STALL_MS
   };
 }
