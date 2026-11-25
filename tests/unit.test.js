@@ -712,7 +712,7 @@ test("fetchAvailableModels sends Authorization only when apiKey is stored", asyn
     };
     globalThis.fetch = async (url, options) => {
       calls.push({ url, options });
-      return { ok: true, json: async () => ({ data: [{ id: "open-webui-model" }] }) };
+      return { ok: true, json: async () => ({ data: [{ id: "open-webui-model", info: { base_model_id: "qwen3-14b" } }] }) };
     };
 
     const { fetchAvailableModels: freshFetchAvailableModels } = require("../background/service-worker.js");
@@ -783,7 +783,7 @@ test("service worker chat completions attach Bearer auth from stored apiKey", as
 
     globalThis.fetch = async (url, options) => {
       if (String(url).endsWith("/models")) {
-        return { ok: true, json: async () => ({ data: [{ id: "open-webui-model" }] }) };
+        return { ok: true, json: async () => ({ data: [{ id: "open-webui-model", info: { base_model_id: "qwen3-14b" } }] }) };
       }
       fetchOptions.push({ url, options });
       return {
@@ -895,8 +895,8 @@ test("Open WebUI model ids (not display names) populate option values and chat p
           ok: true,
           json: async () => ({
             data: [
-              { id: "shadow-villas-hoa", name: "Shadow Villas HOA" },
-              { id: "other-model", name: "Other Model" }
+              { id: "shadow-villas-hoa", name: "Shadow Villas HOA", info: { base_model_id: "qwen3-14b" } },
+              { id: "other-model", name: "Other Model", info: { base_model_id: "qwen3-14b" } }
             ]
           })
         };
@@ -1211,7 +1211,7 @@ test("sidebar clears stale provider model and sends canonical Open WebUI model i
     require("../background/service-worker.js");
     globalThis.fetch = async (url, options) => {
       if (String(url).endsWith("/models")) {
-        return { ok: true, json: async () => ({ data: [{ id: "custom-workspace-model", name: "Custom Workspace Model" }] }) };
+        return { ok: true, json: async () => ({ data: [{ id: "custom-workspace-model", name: "Custom Workspace Model", info: { base_model_id: "qwen3-14b" } }] }) };
       }
       fetchCalls.push({ url, options: JSON.parse(options.body) });
       return { ok: true, body: { getReader: () => ({ read: async () => ({ value: undefined, done: true }) }) } };
@@ -1269,7 +1269,7 @@ test("stale display-name model resolves to canonical id in chat completions", as
     require("../background/service-worker.js");
     globalThis.fetch = async (url, options) => {
       if (String(url).endsWith("/models")) {
-        return { ok: true, json: async () => ({ data: [{ id: "custom-workspace-model", name: "Custom Workspace Model" }] }) };
+        return { ok: true, json: async () => ({ data: [{ id: "custom-workspace-model", name: "Custom Workspace Model", info: { base_model_id: "qwen3-14b" } }] }) };
       }
       fetchBodies.push(JSON.parse(options.body));
       return { ok: true, body: { getReader: () => ({ read: async () => ({ value: undefined, done: true }) }) } };
@@ -1645,7 +1645,7 @@ test("Open WebUI 200 OK stream with 0 visible chars reports HTTP, Content-Type, 
 // Cycle 11: Open WebUI stream:false with knowledge files + wait ticker
 // ---------------------------------------------------------------------------
 
-test("Open WebUI with Knowledge files sends stream:false and renders choices[0].message.content", async () => {
+test("Open WebUI with Knowledge files keeps stream:true, forwards files, and renders JSON fallback", async () => {
   const { posted, fetchBodies } = await runOpenWebUiChat(
     () =>
       makeStreamResponse(
@@ -1663,7 +1663,7 @@ test("Open WebUI with Knowledge files sends stream:false and renders choices[0].
       ]
     }
   );
-  assert.equal(fetchBodies[0].stream, false, "knowledge files must disable streaming for Open WebUI");
+  assert.equal(fetchBodies[0].stream, true, "knowledge files must keep stream:true so Open WebUI streams SSE immediately");
   assert.deepEqual(fetchBodies[0].files, [{ type: "collection", id: "kb-42" }]);
   const chunks = posted.filter((m) => m.type === "CHUNK").map((m) => m.content);
   assert.ok(chunks.includes("Knowledge answer"), `expected message content chunk, got ${JSON.stringify(posted)}`);
@@ -1796,4 +1796,295 @@ test("non-standard error/detail fields surface as ERROR message instead of blank
     /Rate limit exceeded/,
     `expected error message to contain "Rate limit exceeded", got ${detailError.error}`
   );
+});
+
+test("hung fetch before HTTP headers times out via streamStallMs and clears waitTicker", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  const posted = [];
+  let aborted = false;
+
+  try {
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "",
+            model: "shadow-villas-front",
+            systemPrompt: "Sys",
+            maxContextChars: 100,
+            streamStallMs: 1200
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+
+    globalThis.fetch = (url, options = {}) => {
+      if (String(url).endsWith("/models")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            data: [
+              {
+                id: "shadow-villas-front",
+                name: "Shadow Villas Front",
+                info: { meta: { knowledge: [{ type: "collection", id: "kb-hoa" }] } }
+              }
+            ]
+          })
+        });
+      }
+      // Simulate an Open WebUI request that never returns HTTP headers until aborted.
+      return new Promise((_resolve, reject) => {
+        options.signal?.addEventListener("abort", () => {
+          aborted = true;
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    };
+
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: (msg) => posted.push(msg)
+    };
+    onConnect(port);
+    await port.handler({ action: "CHAT", messages: [{ role: "user", content: "Draft a reply" }] });
+
+    assert.equal(aborted, true, "hung fetch must be aborted when streamStallMs expires");
+    const errors = posted.filter((m) => m.type === "ERROR");
+    assert.equal(errors.length, 1, `expected exactly one timeout ERROR, got ${JSON.stringify(posted)}`);
+    assert.match(errors[0].error, /Request timed out: no response from/);
+    assert.equal(posted.some((m) => m.type === "DONE"), false);
+
+    // Ensure waitTicker was cleared and no more STATUS messages arrive after timeout.
+    const countAfterTimeout = posted.length;
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    assert.equal(posted.length, countAfterTimeout, "waitTicker must not post STATUS after timeout");
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Cycle 13: Strict Open WebUI Workspace-only model filtering & explicit selection
+// ---------------------------------------------------------------------------
+
+test("FETCH_MODELS for Open WebUI filters strictly to Workspace models with base_model_id", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onMessage = null;
+
+  try {
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: (fn) => { onMessage = fn; } },
+        onConnect: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "sk-test",
+            model: "",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+
+    globalThis.fetch = async (url) => {
+      assert.equal(String(url), "http://localhost:3000/api/models");
+      return {
+        ok: true,
+        json: async () => ({
+          data: [
+            { id: "qwen3-14b", name: "qwen3-14b" },
+            { id: "text-embedding-nomic-embed-text-v1.5", name: "text-embedding-nomic-embed-text-v1.5" },
+            {
+              id: "shadow-villas-front-desk",
+              name: "Shadow Villas Front Desk",
+              info: { base_model_id: "qwen3-14b" }
+            },
+            {
+              id: "shadow-villas-president",
+              name: "Shadow Villas President",
+              base_model_id: "qwen3-14b"
+            }
+          ]
+        })
+      };
+    };
+
+    const res = await new Promise((resolve) => {
+      onMessage({ type: "FETCH_MODELS" }, {}, resolve);
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.warning, undefined);
+    assert.deepEqual(res.models, [
+      { id: "shadow-villas-front-desk", name: "Shadow Villas Front Desk" },
+      { id: "shadow-villas-president", name: "Shadow Villas President" }
+    ]);
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
+  }
+});
+
+test("FETCH_MODELS for Open WebUI returns warning when zero Workspace models exist", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onMessage = null;
+
+  try {
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: (fn) => { onMessage = fn; } },
+        onConnect: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "sk-test",
+            model: "",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        data: [
+          { id: "qwen3-14b", name: "qwen3-14b" },
+          { id: "text-embedding-nomic-embed-text-v1.5", name: "text-embedding-nomic-embed-text-v1.5" }
+        ]
+      })
+    });
+
+    const res = await new Promise((resolve) => {
+      onMessage({ type: "FETCH_MODELS" }, {}, resolve);
+    });
+
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.models, []);
+    assert.equal(
+      res.warning,
+      "No Open WebUI Workspace models found. Create a custom model in Open WebUI Workspace → Models."
+    );
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
+  }
+});
+
+test("sidebar Open WebUI mode omits Auto option, shows placeholder, and preserves saved Workspace model", async () => {
+  const { loadModels } = require("../sidebar/sidebar.js");
+  const prevChrome = globalThis.chrome;
+  const prevDocument = globalThis.document;
+
+  const makeSelect = () => {
+    const options = [{ value: "", textContent: "Auto Model", disabled: false }];
+    return {
+      options,
+      value: "",
+      selectedIndex: 0,
+      title: "",
+      remove(idx) { options.splice(idx, 1); },
+      appendChild(opt) { options.push(opt); }
+    };
+  };
+
+  try {
+    // 1. No saved model -> placeholder shown, no Auto option, value stays empty
+    const selectEmpty = makeSelect();
+    globalThis.document = {
+      getElementById: (id) => (id === "model-select" ? selectEmpty : null),
+      createElement: () => ({ value: "", textContent: "", disabled: false })
+    };
+    globalThis.chrome = {
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            model: "",
+            defaultModel: "",
+            selectedModel: ""
+          }),
+          set: async () => {}
+        }
+      },
+      runtime: {
+        sendMessage: async () => ({
+          ok: true,
+          models: [
+            { id: "shadow-villas-front-desk", name: "Shadow Villas Front Desk" },
+            { id: "shadow-villas-president", name: "Shadow Villas President" }
+          ]
+        })
+      }
+    };
+
+    await loadModels();
+    assert.equal(selectEmpty.options[0].textContent, "Select a WebUI model…");
+    assert.equal(selectEmpty.options[0].disabled, true);
+    assert.equal(selectEmpty.options.some((o) => /Auto/i.test(o.textContent)), false);
+    assert.equal(selectEmpty.value, "");
+
+    // 2. Saved Workspace model matches -> pre-selected automatically
+    const selectSaved = makeSelect();
+    globalThis.document = {
+      getElementById: (id) => (id === "model-select" ? selectSaved : null),
+      createElement: () => ({ value: "", textContent: "", disabled: false })
+    };
+    globalThis.chrome.storage.local.get = async () => ({
+      provider: "openwebui",
+      baseUrl: "http://localhost:3000/api",
+      selectedModel: "shadow-villas-president"
+    });
+
+    await loadModels();
+    assert.equal(selectSaved.options[0].textContent, "Select a WebUI model…");
+    assert.equal(selectSaved.value, "shadow-villas-president");
+  } finally {
+    globalThis.chrome = prevChrome;
+    globalThis.document = prevDocument;
+  }
 });

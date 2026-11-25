@@ -36,6 +36,11 @@ let conversationHistory = [];
 let pendingAttachments = [];
 let currentPageContext = null;
 let activePort = null;
+let activeAssistantBubble = null;
+let activeAssistantHasText = false;
+let currentProvider = "lmstudio";
+let currentBaseUrl = "";
+let suppressStorageReload = false;
 
 function escapeHtml(str) {
   return String(str)
@@ -141,6 +146,34 @@ function normalizeBaseUrl(rawUrl) {
   return u;
 }
 
+function isOpenWebUiUrl(baseUrl) {
+  try {
+    const url = new URL(String(baseUrl || ""));
+    const p = url.pathname.replace(/\/+$/, "") || "/";
+    if (p === "/api" || p.endsWith("/api")) return true;
+    if (url.port === "3000" && (p === "/" || p === "/v1")) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isOpenWebUiWorkspaceModel(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  return Boolean(String(entry.info?.base_model_id || entry.base_model_id || "").trim());
+}
+
+function isOpenWebUiActive(stored) {
+  const providerId =
+    stored?.provider ||
+    globalThis.document?.getElementById("sidebar-provider-select")?.value ||
+    providerSelect?.value ||
+    currentProvider;
+  if (providerId === "openwebui") return true;
+  const baseUrl = stored?.baseUrl || currentBaseUrl;
+  return Boolean(baseUrl && isOpenWebUiUrl(baseUrl));
+}
+
 function buildAuthHeaders(apiKey, includeContentType = true) {
   const headers = includeContentType ? { "Content-Type": "application/json" } : {};
   const key = String(apiKey || "").trim();
@@ -208,6 +241,7 @@ function getProviderProfile(stored, providerId) {
 function syncProviderUi(providerId) {
   const id = PROVIDER_DEFAULTS[providerId] ? providerId : "lmstudio";
   const label = PROVIDER_LABELS[id] || PROVIDER_LABELS.custom;
+  currentProvider = id;
 
   if (providerSelect) providerSelect.value = id;
   if (providerBadge) {
@@ -222,8 +256,9 @@ async function refreshProviderStatus() {
   const api = globalThis.browser || globalThis.chrome;
   let provider = "lmstudio";
   try {
-    const stored = await api?.storage?.local?.get?.({ provider: "lmstudio" });
+    const stored = await api?.storage?.local?.get?.({ provider: "lmstudio", baseUrl: "" });
     if (stored?.provider && PROVIDER_DEFAULTS[stored.provider]) provider = stored.provider;
+    if (typeof stored?.baseUrl === "string") currentBaseUrl = stored.baseUrl;
   } catch (error) {
     // Keep the previous/default selection on storage errors.
   }
@@ -257,7 +292,9 @@ async function switchProvider(providerId) {
       apiKey: profile.apiKey,
       model: profile.defaultModel,
       defaultModel: profile.defaultModel,
+      selectedModel: profile.defaultModel,
     });
+    currentBaseUrl = profile.baseUrl;
   } catch (error) {
     console.error("Failed to switch provider:", error);
   }
@@ -272,13 +309,23 @@ async function loadModels() {
     let models = [];
     let fetchOk = false;
     let stored = null;
+    let warning = "";
 
     if (api?.storage?.local?.get) {
       stored = await api.storage.local.get(null).catch(() => null);
     }
 
+    if (stored?.provider && PROVIDER_DEFAULTS[stored.provider]) {
+      currentProvider = stored.provider;
+    }
+    if (typeof stored?.baseUrl === "string") {
+      currentBaseUrl = stored.baseUrl;
+    }
+    const openWebUi = isOpenWebUiActive(stored);
+
     if (api?.runtime?.sendMessage) {
       const res = await api.runtime.sendMessage({ type: "FETCH_MODELS" }).catch(() => null);
+      if (res?.warning) warning = String(res.warning);
       if (res?.ok && Array.isArray(res.models)) {
         models = normalizeModelList(res.models);
         fetchOk = true;
@@ -300,13 +347,16 @@ async function loadModels() {
       }).catch(() => null);
       if (directRes?.ok) {
         const data = await directRes.json().catch(() => null);
-        const list = Array.isArray(data)
+        let list = Array.isArray(data)
           ? data
           : Array.isArray(data?.data)
           ? data.data
           : Array.isArray(data?.models)
           ? data.models
           : [];
+        if (openWebUi || isOpenWebUiUrl(baseUrl)) {
+          list = list.filter(isOpenWebUiWorkspaceModel);
+        }
         models = normalizeModelList(list);
         fetchOk = true;
       }
@@ -316,7 +366,19 @@ async function loadModels() {
     if (!selectEl) return models;
     while (selectEl.options.length > 1) selectEl.remove(1);
     if (selectEl.options[0]) {
-      selectEl.options[0].textContent = models.length > 0 ? `Auto (${models[0].name})` : "Auto Model";
+      selectEl.options[0].value = "";
+      if (openWebUi) {
+        selectEl.options[0].textContent = "Select a WebUI model…";
+        selectEl.options[0].disabled = true;
+      } else {
+        selectEl.options[0].textContent = models.length > 0 ? `Auto (${models[0].name})` : "Auto Model";
+        selectEl.options[0].disabled = false;
+      }
+    }
+    if (warning) {
+      selectEl.title = warning;
+    } else if (selectEl.title) {
+      selectEl.title = "";
     }
     // Option value must be the exact model id slug so chat requests resolve.
     models.forEach((m) => {
@@ -327,23 +389,25 @@ async function loadModels() {
     });
 
     // Clear stale model/defaultModel when it no longer exists in the current provider.
-    const storedModel = String(stored?.defaultModel || stored?.model || "").trim();
+    const activeProvider = PROVIDER_DEFAULTS[stored?.provider] ? stored.provider : "lmstudio";
+    const storedModel = String(stored?.selectedModel || stored?.defaultModel || stored?.model || "").trim();
     const resolvedStoredModel = resolveModelSelection(models, storedModel);
     if (fetchOk && storedModel && !resolvedStoredModel) {
-      const activeProvider = PROVIDER_DEFAULTS[stored?.provider] ? stored.provider : "lmstudio";
       const providers = { ...(stored?.providers && typeof stored.providers === "object" ? stored.providers : {}) };
       const activeProfile = { ...(getProviderProfile(stored, activeProvider) || {}), defaultModel: "" };
       providers[activeProvider] = activeProfile;
       try {
-        await api?.storage?.local?.set?.({ model: "", defaultModel: "", providers });
+        await api?.storage?.local?.set?.({ model: "", defaultModel: "", selectedModel: "", providers });
       } catch (error) {
         console.error("Failed to clear stale model:", error);
       }
       selectEl.value = "";
+      if (selectEl.options.length > 0) selectEl.selectedIndex = 0;
     } else if (resolvedStoredModel) {
       selectEl.value = resolvedStoredModel;
     } else {
       selectEl.value = "";
+      if (selectEl.options.length > 0) selectEl.selectedIndex = 0;
     }
 
     return models;
@@ -373,6 +437,11 @@ async function refreshPageContext() {
   }
 }
 
+function renderStatusIndicator(label) {
+  const status = escapeHtml(String(label || "Working..."));
+  return `<span class="status-indicator"><em>${status}</em><span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span></span>`;
+}
+
 function appendBubble(role, htmlContent) {
   if (welcomeState) welcomeState.style.display = "none";
   const div = document.createElement("div");
@@ -386,6 +455,18 @@ function appendBubble(role, htmlContent) {
 async function sendMessage(overrideText) {
   const text = (typeof overrideText === "string" ? overrideText : userInput?.value || "").trim();
   if ((!text && pendingAttachments.length === 0) || activePort) return;
+
+  // Require an explicit Open WebUI Workspace model selection before sending.
+  const selectEl = globalThis.document?.getElementById("model-select") || modelSelect;
+  const selectedModel = String(selectEl?.value || "").trim();
+  if (isOpenWebUiActive() && !selectedModel) {
+    appendBubble(
+      "assistant",
+      `<span style="color:#f28b82;">${escapeHtml("Please select an Open WebUI Workspace model before sending.")}</span>`
+    );
+    selectEl?.focus?.();
+    return;
+  }
 
   const currentFiles = [...pendingAttachments];
   pendingAttachments = [];
@@ -422,8 +503,10 @@ async function sendMessage(overrideText) {
     await refreshPageContext();
   }
 
-  const assistantBubble = appendBubble("assistant", "<em>Thinking...</em>");
+  const assistantBubble = appendBubble("assistant", renderStatusIndicator("Thinking..."));
   let assistantText = "";
+  activeAssistantBubble = assistantBubble;
+  activeAssistantHasText = false;
   setStreamingState(true);
 
   const port = chrome.runtime.connect({ name: "ai-stream" });
@@ -431,17 +514,17 @@ async function sendMessage(overrideText) {
 
   port.onMessage.addListener((msg) => {
     if (msg.type === "THINKING" && !assistantText) {
-      assistantBubble.innerHTML = "<em>Thinking...</em>";
+      assistantBubble.innerHTML = renderStatusIndicator("Thinking...");
     } else if (msg.type === "STATUS") {
       // Live stream progress ("Connecting to <host> (<model>)...",
       // "Receiving stream (N chunks, M chars)...") — show it inside the
       // assistant bubble instead of freezing on "Thinking...".
       if (!assistantText) {
-        const status = escapeHtml(String(msg.status || "Working..."));
-        assistantBubble.innerHTML = `<em>${status}</em>`;
+        assistantBubble.innerHTML = renderStatusIndicator(msg.status || "Working...");
       }
     } else if (msg.type === "CHUNK") {
       assistantText += msg.content || "";
+      if (assistantText) activeAssistantHasText = true;
       assistantBubble.innerHTML = renderMarkdown(assistantText);
       assistantBubble.scrollIntoView({ behavior: "smooth", block: "end" });
     } else if (msg.type === "DONE") {
@@ -452,16 +535,20 @@ async function sendMessage(overrideText) {
         assistantBubble.innerHTML = `<span style="color:#f28b82;">Error: Empty response from model (0 tokens returned)</span>`;
       }
       activePort = null;
+      activeAssistantBubble = null;
+      activeAssistantHasText = false;
       setStreamingState(false);
       port.disconnect();
     } else if (msg.type === "ERROR") {
       assistantBubble.innerHTML = `<span style="color:#f28b82;">Error: ${escapeHtml(msg.error || "Unknown error")}</span>`;
       activePort = null;
+      activeAssistantBubble = null;
+      activeAssistantHasText = false;
       setStreamingState(false);
       port.disconnect();
     } else if (msg.type === "MODEL" && msg.model) {
       const selectEl = globalThis.document?.getElementById("model-select");
-      if (selectEl?.options?.[0]) {
+      if (selectEl?.options?.[0] && !isOpenWebUiActive()) {
         selectEl.options[0].textContent = `Auto (${msg.model})`;
       }
     }
@@ -469,6 +556,8 @@ async function sendMessage(overrideText) {
 
   port.onDisconnect.addListener(() => {
     activePort = null;
+    activeAssistantBubble = null;
+    activeAssistantHasText = false;
     setStreamingState(false);
   });
 
@@ -629,6 +718,30 @@ providerSelect?.addEventListener("change", (e) => {
   switchProvider(e.target.value);
 });
 
+modelSelect?.addEventListener("change", async (e) => {
+  const api = globalThis.browser || globalThis.chrome;
+  const chosen = String(e.target?.value || "").trim();
+  if (!api?.storage?.local?.get || !api?.storage?.local?.set) return;
+  try {
+    suppressStorageReload = true;
+    const stored = await api.storage.local.get(null);
+    const activeProvider = PROVIDER_DEFAULTS[stored?.provider] ? stored.provider : currentProvider;
+    const providers = { ...(stored?.providers && typeof stored.providers === "object" ? stored.providers : {}) };
+    const profile = { ...getProviderProfile(stored, activeProvider), defaultModel: chosen };
+    providers[activeProvider] = profile;
+    await api.storage.local.set({
+      model: chosen,
+      defaultModel: chosen,
+      selectedModel: chosen,
+      providers,
+    });
+  } catch (error) {
+    console.error("Failed to save selected model:", error);
+  } finally {
+    setTimeout(() => { suppressStorageReload = false; }, 100);
+  }
+});
+
 summarizeBtn?.addEventListener("click", () => triggerQuickAction("summarize"));
 draftReplyBtn?.addEventListener("click", () => triggerQuickAction("draft-reply"));
 keyTakeawaysBtn?.addEventListener("click", () => triggerQuickAction("key-takeaways"));
@@ -652,6 +765,11 @@ fileInput?.addEventListener("change", async (e) => {
 sendBtn?.addEventListener("click", () => sendMessage());
 
 stopBtn?.addEventListener("click", () => {
+  if (activeAssistantBubble && !activeAssistantHasText) {
+    activeAssistantBubble.innerHTML = "<em>Stopped.</em>";
+  }
+  activeAssistantBubble = null;
+  activeAssistantHasText = false;
   if (activePort) {
     activePort.postMessage({ action: "STOP" });
     activePort.disconnect();
@@ -725,8 +843,8 @@ if (typeof module !== "undefined") {
 
 // Reload models automatically when the active provider or its connection details change.
 (globalThis.browser || globalThis.chrome)?.storage?.onChanged?.addListener((changes, area) => {
-  if (area !== "local" || !changes) return;
-  const relevantKeys = ["provider", "baseUrl", "apiKey", "providers", "model", "defaultModel"];
+  if (area !== "local" || !changes || suppressStorageReload) return;
+  const relevantKeys = ["provider", "baseUrl", "apiKey", "providers", "model", "defaultModel", "selectedModel"];
   if (!relevantKeys.some((key) => changes[key])) return;
   refreshProviderStatus();
   if (typeof loadModels === "function") loadModels();

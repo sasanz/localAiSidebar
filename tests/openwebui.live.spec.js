@@ -6,7 +6,7 @@ const path = require("path");
 const EXTENSION_PATH = path.resolve(__dirname, "..");
 
 test("Open WebUI live E2E round-trip", async () => {
-  test.setTimeout(120000);
+  test.setTimeout(300000);
 
   test.skip(
     !process.env.OPENWEBUI_API_KEY,
@@ -180,7 +180,7 @@ test("Open WebUI live E2E round-trip", async () => {
     try {
       // Wait until the assistant bubble stops showing a transient placeholder
       // ("Thinking..." / "Connecting to..." / "Waiting for..." / "HTTP ..." /
-      // "Receiving stream...") so a stall surfaces as a 90s timeout with the
+      // "Receiving stream...") so a stall surfaces as a 240s timeout with the
       // live bubble text attached.
       await sidebarPage.waitForFunction(() => {
         const bubbles = document.querySelectorAll(
@@ -195,7 +195,7 @@ test("Open WebUI live E2E round-trip", async () => {
             text
           )
         );
-      }, { timeout: 90000 });
+      }, { timeout: 240000 });
 
       capturedText = (await assistantBubble.textContent()) || "";
 
@@ -205,10 +205,13 @@ test("Open WebUI live E2E round-trip", async () => {
         );
       }
       expect(capturedText.trim()).not.toBe("");
+      await expect(assistantBubble.locator(".typing-dots")).toHaveCount(0, { timeout: 10000 });
+      await expect(sidebarPage.locator("#send-btn")).toBeVisible({ timeout: 10000 });
+      await expect(sidebarPage.locator("#stop-btn")).toBeHidden({ timeout: 10000 });
     } catch (err) {
       const liveText = (await assistantBubble.textContent() || "").trim();
       throw new Error(
-        `Assistant message did not render non-empty text within 90s. ` +
+        `Assistant message did not render non-empty text within 240s. ` +
         `Live #chat-messages .message.assistant bubble text: ${JSON.stringify(
           liveText
         )} (e.g. "Connecting to...", "Waiting for...", "Receiving stream...", "Thinking..."). ` +

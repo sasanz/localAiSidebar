@@ -1,6 +1,8 @@
 const extApi = globalThis.browser || globalThis.chrome;
 
 const CHAT_STREAM_STALL_MS = 300000;
+const NO_OPENWEBUI_WORKSPACE_MODELS_WARNING =
+  "No Open WebUI Workspace models found. Create a custom model in Open WebUI Workspace → Models.";
 
 function initSidePanel() {
   if (extApi?.sidePanel?.setOptions) {
@@ -28,7 +30,8 @@ const DEFAULT_SETTINGS = {
   model: "",
   systemPrompt: "You are a helpful AI assistant. Use the provided webpage context to answer the user's questions accurately and concisely.",
   maxContextChars: 12000,
-  apiKey: ""
+  apiKey: "",
+  streamStallMs: CHAT_STREAM_STALL_MS
 };
 
 function normalizeBaseUrl(rawUrl) {
@@ -54,6 +57,14 @@ function isOpenWebUiUrl(baseUrl) {
   } catch {
     return false;
   }
+}
+
+// Strict Open WebUI Workspace model predicate: custom Workspace models define
+// info.base_model_id (or top-level base_model_id), whereas raw upstream base
+// models (e.g. qwen3-14b, embedding models) do not.
+function isOpenWebUiWorkspaceModel(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  return Boolean(String(entry.info?.base_model_id || entry.base_model_id || "").trim());
 }
 
 function buildAuthHeaders(apiKey, includeContentType = true) {
@@ -211,6 +222,7 @@ async function fetchAvailableModels(customBaseUrl, customApiKey) {
   const settings = await getSettings();
   const baseUrl = normalizeBaseUrl(customBaseUrl || settings.baseUrl);
   const apiKey = customApiKey !== undefined ? customApiKey : settings.apiKey;
+  const openWebUi = isOpenWebUiUrl(baseUrl);
   const res = await fetch(`${baseUrl}/models`, {
     headers: buildAuthHeaders(apiKey, false)
   });
@@ -228,6 +240,8 @@ async function fetchAvailableModels(customBaseUrl, customApiKey) {
   for (const entry of list) {
     const model = cacheModelMetadata(entry);
     if (!model) continue;
+    // For Open WebUI, strictly return only Workspace models (those declaring base_model_id).
+    if (openWebUi && !isOpenWebUiWorkspaceModel(entry)) continue;
     formatted.push(model.name !== model.id ? model : model.id);
   }
   return formatted;
@@ -235,9 +249,20 @@ async function fetchAvailableModels(customBaseUrl, customApiKey) {
 
 extApi?.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "FETCH_MODELS") {
-    fetchAvailableModels(message.baseUrl, message.apiKey)
-      .then((models) => sendResponse({ ok: true, models }))
-      .catch((err) => sendResponse({ ok: false, error: err.message, models: [] }));
+    (async () => {
+      try {
+        const settings = await getSettings();
+        const baseUrl = normalizeBaseUrl(message.baseUrl || settings.baseUrl);
+        const models = await fetchAvailableModels(message.baseUrl, message.apiKey);
+        const payload = { ok: true, models };
+        if (isOpenWebUiUrl(baseUrl) && models.length === 0) {
+          payload.warning = NO_OPENWEBUI_WORKSPACE_MODELS_WARNING;
+        }
+        sendResponse(payload);
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message, models: [] });
+      }
+    })();
     return true;
   }
 
@@ -266,13 +291,16 @@ extApi?.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 extApi?.runtime.onConnect.addListener((port) => {
   if (port.name !== "ai-stream") return;
   let controller = null;
+  let cleanupActiveTimers = null;
 
   port.onDisconnect.addListener(() => {
+    if (cleanupActiveTimers) cleanupActiveTimers();
     if (controller) controller.abort();
   });
 
   port.onMessage.addListener(async (msg) => {
     if (msg?.action === "STOP") {
+      if (cleanupActiveTimers) cleanupActiveTimers();
       if (controller) controller.abort();
       return;
     }
@@ -281,38 +309,62 @@ extApi?.runtime.onConnect.addListener((port) => {
 
     controller = new AbortController();
 
-    // Stall diagnostics are armed before the read loop and re-armed on every
-    // chunk; they abort the fetch and post an ERROR when no bytes arrive
-    // within CHAT_STREAM_STALL_MS.
+    // Stall diagnostics are armed before fetch() and re-armed on every stream
+    // chunk; they abort the request and post an ERROR if no headers or bytes
+    // arrive within stallMs (default CHAT_STREAM_STALL_MS).
     let baseUrl = "";
     let waitTicker = null;
+    let stallTimer = null;
+    let timedOut = false;
+    let responseHeadersReceived = false;
+    let stallMs = CHAT_STREAM_STALL_MS;
+
     const clearWaitTicker = () => {
       if (waitTicker) {
         clearInterval(waitTicker);
         waitTicker = null;
       }
     };
-    let stallTimer = null;
     const clearStallTimer = () => {
       if (stallTimer) {
         clearTimeout(stallTimer);
         stallTimer = null;
       }
     };
+    const cleanupTimers = () => {
+      clearWaitTicker();
+      clearStallTimer();
+    };
+    cleanupActiveTimers = cleanupTimers;
+
+    const startWaitTicker = (fn) => {
+      clearWaitTicker();
+      waitTicker = setInterval(fn, 1000);
+      waitTicker?.unref?.();
+    };
+
     const armStallTimer = () => {
       clearStallTimer();
       stallTimer = setTimeout(() => {
         stallTimer = null;
+        timedOut = true;
+        clearWaitTicker();
         try { controller.abort(); } catch { /* stream already ended */ }
-        port.postMessage({
-          type: "ERROR",
-          error: `Stream stalled: no data received from ${baseUrl} within ${CHAT_STREAM_STALL_MS / 1000}s`
-        });
-      }, CHAT_STREAM_STALL_MS);
+        const secs = Math.round(stallMs / 1000);
+        const error = responseHeadersReceived
+          ? `Stream stalled: no data received from ${baseUrl} within ${secs}s`
+          : `Request timed out: no response from ${baseUrl} within ${secs}s`;
+        port.postMessage({ type: "ERROR", error });
+      }, stallMs);
+      stallTimer?.unref?.();
     };
 
     try {
       const settings = await getSettings();
+      const customStallMs = Number(settings.streamStallMs);
+      if (Number.isFinite(customStallMs) && customStallMs > 0) {
+        stallMs = customStallMs;
+      }
       baseUrl = normalizeBaseUrl(settings.baseUrl);
 
       let requestedModel =
@@ -348,7 +400,10 @@ extApi?.runtime.onConnect.addListener((port) => {
 
       const fullMessages = [{ role: "system", content: systemContent }, ...(msg.messages || [])];
 
-      // Open WebUI workspace models declare knowledge; forward it as `files`.
+      // Open WebUI workspace models declare knowledge; forward it as `files`
+      // while keeping stream: true so Open WebUI streams SSE tokens as soon as
+      // RAG retrieval completes (and still falls back to JSON parsing if the
+      // server responds with application/json).
       if (!modelCatalog.has(model)) {
         try {
           await fetchAvailableModels(baseUrl);
@@ -365,25 +420,21 @@ extApi?.runtime.onConnect.addListener((port) => {
         requestBody.files = files;
       }
 
-      // Open WebUI returns a single JSON response (no SSE) when knowledge
-      // files are attached. Disable streaming so long RAG + GPU inference
-      // completes as one response instead of hanging on an open SSE stream.
-      if ((settings.provider === "openwebui" || isOpenWebUiUrl(baseUrl)) && requestBody.files) {
-        requestBody.stream = false;
-      }
-
       // Keep the MV3 service worker port alive while the server spins up.
       // RAG retrieval + GPU inference can take minutes before HTTP headers
-      // arrive, so post an elapsed-time STATUS every second.
+      // arrive, so post an elapsed-time STATUS every second and arm the
+      // timeout so a hung request never waits forever.
       const waitStartedAt = Date.now();
       const postWaitStatus = () => {
+        if (timedOut) return;
         const elapsed = Math.floor((Date.now() - waitStartedAt) / 1000);
         port.postMessage({
           type: "STATUS",
           status: `Waiting for Open WebUI response (${elapsed}s)...`
         });
       };
-      waitTicker = setInterval(postWaitStatus, 1000);
+      startWaitTicker(postWaitStatus);
+      armStallTimer();
 
       let response = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
@@ -391,7 +442,10 @@ extApi?.runtime.onConnect.addListener((port) => {
         body: JSON.stringify(requestBody),
         signal: controller.signal
       });
+      responseHeadersReceived = true;
       clearWaitTicker();
+      clearStallTimer();
+      if (timedOut) return;
 
       // Report the HTTP status immediately so the sidebar shows progress
       // while the body is read (especially for non-streaming JSON responses).
@@ -416,12 +470,19 @@ extApi?.runtime.onConnect.addListener((port) => {
           if (retryFiles) {
             retryBody.files = retryFiles;
           }
+          responseHeadersReceived = false;
+          startWaitTicker(postWaitStatus);
+          armStallTimer();
           response = await fetch(`${baseUrl}/chat/completions`, {
             method: "POST",
             headers: buildAuthHeaders(settings.apiKey),
             body: JSON.stringify(retryBody),
             signal: controller.signal
           });
+          responseHeadersReceived = true;
+          clearWaitTicker();
+          clearStallTimer();
+          if (timedOut) return;
         }
       }
 
@@ -535,12 +596,20 @@ extApi?.runtime.onConnect.addListener((port) => {
           postStreamStatus();
           if (sawDone) break;
         }
+        const flushed = decoder.decode();
+        if (flushed) {
+          rawBodyText += flushed;
+          buffer += flushed;
+        }
         if (buffer.trim()) {
           processSseLine(buffer);
           buffer = "";
         }
+      } else if (typeof response.text === "function") {
+        rawBodyText = await response.text();
       }
       clearStallTimer();
+      if (timedOut) return;
 
       // Some servers answer with application/json even when streaming was
       // requested; fall back to parsing the accumulated body.
@@ -583,12 +652,12 @@ extApi?.runtime.onConnect.addListener((port) => {
 
       port.postMessage({ type: "DONE" });
     } catch (err) {
-      if (err.name !== "AbortError") {
+      if (!timedOut && err.name !== "AbortError") {
         port.postMessage({ type: "ERROR", error: err.message || "Connection failed." });
       }
     } finally {
-      clearWaitTicker();
-      clearStallTimer();
+      cleanupTimers();
+      if (cleanupActiveTimers === cleanupTimers) cleanupActiveTimers = null;
     }
   });
 });
@@ -608,6 +677,7 @@ if (typeof module !== "undefined") {
     normalizeKnowledgeFiles,
     processThinkBlocks,
     isOpenWebUiUrl,
+    isOpenWebUiWorkspaceModel,
     CHAT_STREAM_STALL_MS
   };
 }
