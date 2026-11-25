@@ -207,3 +207,35 @@ footer:focus-within, .composer:focus-within { border-color: #8ab4f8; }
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
 }
+
+/* Active Provider Badge */
+.provider-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  color: #9aa0a6;
+  background: #1e1f20;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+.provider-badge[data-provider="openwebui"] {
+  color: #c58af9;
+  border-color: rgba(197, 138, 249, 0.4);
+  background: rgba(197, 138, 249, 0.12);
+}
+.provider-badge[data-provider="ollama"] {
+  color: #81c995;
+  border-color: rgba(129, 201, 149, 0.35);
+  background: rgba(129, 201, 149, 0.1);
+}
+.provider-badge[data-provider="custom"] {
+  color: #fdd663;
+  border-color: rgba(253, 214, 99, 0.35);
+  background: rgba(253, 214, 99, 0.1);
+}

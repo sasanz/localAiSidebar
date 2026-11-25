@@ -2,9 +2,10 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { renderMarkdown, escapeHtml, loadModels, normalizeBaseUrl, buildQuickActionPrompt } = require("../sidebar/sidebar.js");
+const { renderMarkdown, escapeHtml, loadModels, normalizeBaseUrl, buildAuthHeaders, buildQuickActionPrompt } = require("../sidebar/sidebar.js");
 const { classifyFile, extractTextFromDocxXml, buildUserMessagePayload, parseAttachment } = require("../sidebar/file-parser.js");
-const { isRestricted, fetchAvailableModels } = require("../background/service-worker.js");
+const { isRestricted, fetchAvailableModels, buildAuthHeaders: buildSwAuthHeaders, normalizeBaseUrl: normalizeSwBaseUrl } = require("../background/service-worker.js");
+const { buildProviderProfiles, applyProviderProfile, shouldShowApiKey } = require("../options/options.js");
 
 const rootDir = path.resolve(__dirname, "..");
 
@@ -646,4 +647,426 @@ test("buildQuickActionPrompt includes optional guidance for summarize and draft 
   assert.match(draft, /ONLY the email body text/);
   assert.match(draft, /confirm Tuesday/);
   assert.equal(draft.includes("Additional guidance from the user: confirm Tuesday"), true);
+});
+
+// ---------------------------------------------------------------------------
+// Cycle 4: Open WebUI provider, API key auth, URL normalization
+// ---------------------------------------------------------------------------
+
+test("normalizeBaseUrl maps Open WebUI URLs to /api and keeps LM Studio/Ollama at /v1", () => {
+  assert.equal(normalizeBaseUrl("http://localhost:3000/api"), "http://localhost:3000/api");
+  assert.equal(normalizeBaseUrl("http://localhost:3000/api/v1"), "http://localhost:3000/api");
+  assert.equal(normalizeBaseUrl("http://localhost:3000/api/v1/"), "http://localhost:3000/api");
+  assert.equal(normalizeBaseUrl("http://localhost:3000/api/"), "http://localhost:3000/api");
+  assert.equal(normalizeSwBaseUrl("http://localhost:3000/api"), "http://localhost:3000/api");
+  assert.equal(normalizeSwBaseUrl("http://localhost:3000/api/v1"), "http://localhost:3000/api");
+
+  // Existing LM Studio / Ollama behavior is unchanged.
+  assert.equal(normalizeBaseUrl("http://127.0.0.1:1234"), "http://127.0.0.1:1234/v1");
+  assert.equal(normalizeBaseUrl("http://127.0.0.1:1234/v1/"), "http://127.0.0.1:1234/v1");
+  assert.equal(normalizeBaseUrl("http://127.0.0.1:11434/"), "http://127.0.0.1:11434/v1");
+});
+
+test("buildAuthHeaders adds a trimmed Bearer token only when an API key is configured", () => {
+  assert.deepEqual(buildAuthHeaders("sk-test"), {
+    "Content-Type": "application/json",
+    Authorization: "Bearer sk-test"
+  });
+  assert.deepEqual(buildAuthHeaders("  sk-test  "), {
+    "Content-Type": "application/json",
+    Authorization: "Bearer sk-test"
+  });
+  assert.deepEqual(buildAuthHeaders(""), { "Content-Type": "application/json" });
+  assert.deepEqual(buildAuthHeaders(undefined), { "Content-Type": "application/json" });
+  assert.deepEqual(buildAuthHeaders("sk-test", false), { Authorization: "Bearer sk-test" });
+  assert.deepEqual(buildAuthHeaders("", false), {});
+
+  // Service worker helper must behave identically.
+  assert.deepEqual(buildSwAuthHeaders("sk-test"), {
+    "Content-Type": "application/json",
+    Authorization: "Bearer sk-test"
+  });
+  assert.deepEqual(buildSwAuthHeaders("", false), {});
+});
+
+test("fetchAvailableModels sends Authorization only when apiKey is stored", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  const calls = [];
+  const settings = { baseUrl: "http://localhost:3000/api", apiKey: "sk-test" };
+
+  try {
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: { local: { get: async () => ({ ...settings }) } }
+    };
+    globalThis.fetch = async (url, options) => {
+      calls.push({ url, options });
+      return { ok: true, json: async () => ({ data: [{ id: "open-webui-model" }] }) };
+    };
+
+    const { fetchAvailableModels: freshFetchAvailableModels } = require("../background/service-worker.js");
+
+    const models = await freshFetchAvailableModels();
+    assert.deepEqual(models, ["open-webui-model"]);
+    assert.equal(calls[0].url, "http://localhost:3000/api/models");
+    assert.equal(calls[0].options.headers.Authorization, "Bearer sk-test");
+    assert.equal(calls[0].options.headers["Content-Type"], undefined);
+
+    settings.baseUrl = "http://localhost:3000/api/v1";
+    settings.apiKey = "";
+    await freshFetchAvailableModels();
+    assert.equal(calls[1].url, "http://localhost:3000/api/models");
+    assert.equal(calls[1].options.headers.Authorization, undefined);
+
+    // An explicit per-request key overrides storage.
+    await freshFetchAvailableModels("http://localhost:3000/api", "sk-override");
+    assert.equal(calls[2].options.headers.Authorization, "Bearer sk-override");
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
+  }
+});
+
+test("service worker chat completions attach Bearer auth from stored apiKey", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  const posted = [];
+  const fetchOptions = [];
+  const makePort = () => {
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: (msg) => posted.push(msg)
+    };
+    return port;
+  };
+
+  try {
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "sk-test",
+            model: "open-webui-model",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+    assert.equal(typeof onConnect, "function");
+
+    globalThis.fetch = async (url, options) => {
+      if (String(url).endsWith("/models")) {
+        return { ok: true, json: async () => ({ data: [{ id: "open-webui-model" }] }) };
+      }
+      fetchOptions.push({ url, options });
+      return {
+        ok: true,
+        body: { getReader: () => ({ read: async () => ({ value: undefined, done: true }) }) }
+      };
+    };
+
+    const port = makePort();
+    onConnect(port);
+    await port.handler({ action: "CHAT", messages: [{ role: "user", content: "hi" }] });
+
+    assert.equal(fetchOptions[0].url, "http://localhost:3000/api/chat/completions");
+    assert.equal(fetchOptions[0].options.headers.Authorization, "Bearer sk-test");
+    assert.equal(fetchOptions[0].options.headers["Content-Type"], "application/json");
+
+    // Without a stored key, no Authorization header is sent.
+    globalThis.chrome.storage.local.get = async () => ({
+      provider: "openwebui",
+      baseUrl: "http://localhost:3000/api/v1",
+      apiKey: "",
+      model: "open-webui-model",
+      systemPrompt: "Sys",
+      maxContextChars: 100
+    });
+    const port2 = makePort();
+    onConnect(port2);
+    await port2.handler({ action: "CHAT", messages: [{ role: "user", content: "hi again" }] });
+
+    assert.equal(fetchOptions[1].url, "http://localhost:3000/api/chat/completions");
+    assert.equal(fetchOptions[1].options.headers.Authorization, undefined);
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
+  }
+});
+
+test("Open WebUI model ids (not display names) populate option values and chat payloads", async () => {
+  // Part A: the sidebar dropdown must use the id slug as its value.
+  const options = [{ value: "", textContent: "Auto Model" }];
+  const fakeSelect = {
+    options,
+    remove(idx) { options.splice(idx, 1); },
+    appendChild(opt) { options.push(opt); }
+  };
+
+  try {
+    globalThis.document = {
+      getElementById: (id) => (id === "model-select" ? fakeSelect : null),
+      createElement: () => ({ value: "", textContent: "" })
+    };
+    globalThis.chrome = {
+      runtime: {
+        sendMessage: async () => ({
+          ok: true,
+          models: [{ id: "shadow-villas-hoa", name: "Shadow Villas HOA" }]
+        })
+      }
+    };
+
+    await loadModels();
+    const modelOption = options.find((o) => o.value === "shadow-villas-hoa");
+    assert.ok(modelOption, "option value must be the model id slug");
+    assert.equal(modelOption.textContent, "Shadow Villas HOA");
+    assert.equal(options.some((o) => o.value === "Shadow Villas HOA"), false);
+  } finally {
+    delete globalThis.document;
+    delete globalThis.chrome;
+  }
+
+  // Part B: Auto Model must resolve to the id slug in the chat request.
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  let chatBody = null;
+  const posted = [];
+  const fetchUrls = [];
+
+  try {
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "",
+            model: "",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+
+    globalThis.fetch = async (url, opts) => {
+      fetchUrls.push(url);
+      if (String(url).endsWith("/models")) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [
+              { id: "shadow-villas-hoa", name: "Shadow Villas HOA" },
+              { id: "other-model", name: "Other Model" }
+            ]
+          })
+        };
+      }
+      chatBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        body: { getReader: () => ({ read: async () => ({ value: undefined, done: true }) }) }
+      };
+    };
+
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: (msg) => posted.push(msg)
+    };
+    onConnect(port);
+    await port.handler({ action: "CHAT", messages: [{ role: "user", content: "hi" }] });
+
+    assert.equal(fetchUrls[0], "http://localhost:3000/api/models");
+    assert.equal(fetchUrls[1], "http://localhost:3000/api/chat/completions");
+    assert.equal(chatBody.model, "shadow-villas-hoa");
+    assert.deepEqual(
+      posted.find((m) => m.type === "MODEL"),
+      { type: "MODEL", model: "shadow-villas-hoa" }
+    );
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Cycle 5: per-provider profiles and Open WebUI knowledge forwarding
+// ---------------------------------------------------------------------------
+
+test("provider profiles keep baseUrl, apiKey, and defaultModel isolated", () => {
+  const stored = {
+    custom: {
+      baseUrl: "http://127.0.0.1:9090/v1",
+      apiKey: "custom-key",
+      defaultModel: "custom-workspace-model"
+    }
+  };
+
+  const profiles = buildProviderProfiles(stored, {
+    provider: "lmstudio",
+    baseUrl: "http://localhost:1234/v1",
+    apiKey: "",
+    model: "",
+    defaultModel: ""
+  });
+
+  assert.deepEqual(applyProviderProfile(profiles, "custom"), {
+    baseUrl: "http://127.0.0.1:9090/v1",
+    apiKey: "custom-key",
+    defaultModel: "custom-workspace-model"
+  });
+  assert.equal(applyProviderProfile(profiles, "ollama").baseUrl, "http://127.0.0.1:11434/v1");
+  assert.equal(applyProviderProfile(profiles, "openwebui").baseUrl, "http://localhost:3000/api");
+  assert.equal(applyProviderProfile(profiles, "openwebui").apiKey, "");
+  assert.equal(applyProviderProfile(profiles, "lmstudio").baseUrl, "http://localhost:1234/v1");
+
+  // Legacy top-level settings seed the active provider when no profile exists yet.
+  const legacy = buildProviderProfiles({}, {
+    provider: "openwebui",
+    baseUrl: "http://localhost:3000/api",
+    apiKey: "sk-legacy",
+    model: "legacy-model",
+    defaultModel: ""
+  });
+  assert.equal(legacy.openwebui.baseUrl, "http://localhost:3000/api");
+  assert.equal(legacy.openwebui.apiKey, "sk-legacy");
+  assert.equal(legacy.openwebui.defaultModel, "legacy-model");
+  assert.equal(legacy.lmstudio.defaultModel, "");
+
+  assert.equal(shouldShowApiKey("openwebui"), true);
+  assert.equal(shouldShowApiKey("custom"), true);
+  assert.equal(shouldShowApiKey("lmstudio"), false);
+  assert.equal(shouldShowApiKey("ollama"), false);
+});
+
+test("Open WebUI workspace knowledge is forwarded as files while plain models omit it", async () => {
+  const swPath = require.resolve("../background/service-worker.js");
+  let onConnect = null;
+  const requestedUrls = [];
+  const chatBodies = [];
+  const makePort = () => {
+    const port = {
+      name: "ai-stream",
+      onDisconnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { port.handler = fn; } },
+      postMessage: () => {}
+    };
+    return port;
+  };
+
+  try {
+    delete require.cache[swPath];
+
+    globalThis.chrome = {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnect = fn; } },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        local: {
+          get: async () => ({
+            provider: "openwebui",
+            baseUrl: "http://localhost:3000/api",
+            apiKey: "",
+            model: "",
+            systemPrompt: "Sys",
+            maxContextChars: 100
+          })
+        }
+      }
+    };
+
+    require("../background/service-worker.js");
+
+    globalThis.fetch = async (url, options) => {
+      requestedUrls.push(String(url));
+      if (String(url).endsWith("/models")) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [
+              {
+                id: "custom-workspace-model",
+                name: "Custom Workspace Model",
+                info: { meta: { knowledge: [{ type: "collection", id: "kb-generic" }] } }
+              },
+              { id: "plain-openai-model", name: "Plain OpenAI Model" }
+            ]
+          })
+        };
+      }
+      chatBodies.push(JSON.parse(options.body));
+      return {
+        ok: true,
+        body: { getReader: () => ({ read: async () => ({ value: undefined, done: true }) }) }
+      };
+    };
+
+    const workspacePort = makePort();
+    onConnect(workspacePort);
+    await workspacePort.handler({
+      action: "CHAT",
+      messages: [{ role: "user", content: "hi" }],
+      modelOverride: "custom-workspace-model"
+    });
+
+    assert.equal(chatBodies[0].model, "custom-workspace-model");
+    assert.deepEqual(chatBodies[0].files, [{ type: "collection", id: "kb-generic" }]);
+
+    const plainPort = makePort();
+    onConnect(plainPort);
+    await plainPort.handler({
+      action: "CHAT",
+      messages: [{ role: "user", content: "hello again" }],
+      modelOverride: "plain-openai-model"
+    });
+
+    assert.equal(chatBodies[1].model, "plain-openai-model");
+    assert.equal("files" in chatBodies[1], false);
+    assert.equal(requestedUrls[0], "http://localhost:3000/api/models");
+  } finally {
+    delete require.cache[swPath];
+    delete globalThis.chrome;
+    delete globalThis.fetch;
+  }
 });

@@ -4,80 +4,200 @@
   <meta charset="UTF-8">
   <title>Local AI Sidebar Settings</title>
   <style>
+    * { box-sizing: border-box; }
     body {
-      font-family: Arial, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
       background: #121212;
       color: #e0e0e0;
       margin: 0;
-      padding: 0;
+      padding: 24px 16px;
       display: flex;
       justify-content: center;
-      align-items: center;
-      height: 100vh;
+      align-items: flex-start;
+      min-height: 100vh;
     }
     form {
       background: #1e1e1e;
-      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 12px;
       padding: 20px;
-      width: 320px;
-      box-shadow: 0 2px 10px rgba(0, 0, 0, .5);
+      width: 420px;
+      max-width: 100%;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    }
+    h1 {
+      font-size: 16px;
+      font-weight: 600;
+      margin: 0 0 4px;
+      color: #f1f3f4;
+    }
+    .subtitle {
+      font-size: 12px;
+      color: #9aa0a6;
+      margin-bottom: 16px;
     }
     label {
       display: block;
-      margin-top: 12px;
-      font-size: 14px;
+      margin-top: 14px;
+      font-size: 13px;
+      color: #c4c7c5;
     }
     input[type=text],
+    input[type=password],
     input[type=number],
-    textarea {
+    textarea,
+    select {
       width: 100%;
-      padding: 6px;
-      border: none;
-      background: #333;
+      padding: 8px 10px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: #2a2b2d;
       color: #fff;
-      border-radius: 4px;
-      margin-top: 4px;
-      box-sizing: border-box;
+      border-radius: 6px;
+      margin-top: 5px;
+      font-size: 13px;
+      outline: none;
+    }
+    input:focus, textarea:focus, select:focus {
+      border-color: #8ab4f8;
     }
     textarea {
-      resize: none;
-      height: 80px;
+      resize: vertical;
+      min-height: 80px;
     }
-    button {
-      margin-top: 16px;
-      padding: 8px 12px;
-      border: none;
-      border-radius: 4px;
-      background: #3a86ff;
-      color: white;
-      font-weight: bold;
+    .provider-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+      padding: 4px;
+      background: #17181a;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 10px;
+    }
+    .provider-tab {
+      flex: 1 1 auto;
+      margin: 0;
+      padding: 7px 10px;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      background: transparent;
+      color: #9aa0a6;
+      font-size: 12px;
+      font-weight: 600;
       cursor: pointer;
+      transition: background 0.15s, color 0.15s, border-color 0.15s;
     }
-    button[type=button] {
-      background: #555;
+    .provider-tab:hover {
+      color: #e3e3e3;
+      background: #24262a;
     }
+    .provider-tab.active {
+      background: rgba(138, 180, 248, 0.14);
+      border-color: rgba(138, 180, 248, 0.45);
+      color: #8ab4f8;
+    }
+    /* Kept in the DOM for backwards-compatible automation; hidden from view. */
+    .legacy-provider-select {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: 0;
+      border: 0;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .server-status {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #9aa0a6;
+    }
+    .server-status.is-ok { color: #81c995; }
+    .server-status.is-error { color: #f28b82; }
+    .field-group[hidden] { display: none !important; }
+    .row {
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+    }
+    .row .grow { flex: 1; }
+    button {
+      margin-top: 0;
+      padding: 8px 12px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 6px;
+      background: #2a2b2d;
+      color: #e3e3e3;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover {
+      background: #34363a;
+      border-color: rgba(138, 180, 248, 0.4);
+    }
+    #refresh-models-btn {
+      margin-top: 5px;
+      white-space: nowrap;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 18px;
+    }
+    .actions .primary {
+      background: #3a86ff;
+      border-color: #3a86ff;
+      color: #fff;
+    }
+    .actions .primary:hover { background: #2f74e0; }
     #status-msg {
       display: block;
       margin-top: 10px;
       color: #90ee90;
-      font-size: 13px;
+      font-size: 12px;
       text-align: center;
+      min-height: 16px;
     }
   </style>
 </head>
 <body>
   <form id="settings-form">
-    <label for="provider">Provider</label>
-    <select id="provider" name="provider">
+    <h1>Connection Profiles</h1>
+    <div class="subtitle">Each provider keeps its own URL, key, and default model.</div>
+
+    <div class="provider-tabs" id="provider-tabs" role="tablist" aria-label="Provider">
+      <button type="button" class="provider-tab" role="tab" data-provider="lmstudio">LM Studio</button>
+      <button type="button" class="provider-tab" role="tab" data-provider="ollama">Ollama</button>
+      <button type="button" class="provider-tab" role="tab" data-provider="openwebui">Open WebUI</button>
+      <button type="button" class="provider-tab" role="tab" data-provider="custom">Custom</button>
+    </div>
+
+    <select id="provider" name="provider" class="legacy-provider-select" tabindex="-1" aria-hidden="true">
       <option value="lmstudio">LM Studio</option>
       <option value="ollama">Ollama</option>
+      <option value="openwebui">Open WebUI (Local)</option>
+      <option value="custom">Custom (OpenAI-compatible)</option>
     </select>
 
     <label for="baseUrl">Base URL</label>
-    <input type="text" id="baseUrl" name="baseUrl"><div id="server-status">Checking server...</div>
+    <input type="text" id="baseUrl" name="baseUrl">
+    <div id="server-status" class="server-status">Checking server...</div>
 
-    <label for="model">Model</label>
-    <select id="model" name="model"><option value="">Auto-select first model</option></select><button type="button" id="refresh-models-btn">Refresh</button>
+    <div id="api-key-group" class="field-group" hidden>
+      <label for="api-key">API Key (optional — required for Open WebUI)</label>
+      <input type="password" id="api-key" name="apiKey" autocomplete="off" placeholder="sk-...">
+    </div>
+
+    <div class="row">
+      <div class="grow">
+        <label for="model">Default Model</label>
+        <select id="model" name="model"><option value="">Auto-select first model</option></select>
+      </div>
+      <button type="button" id="refresh-models-btn">Refresh</button>
+    </div>
 
     <label for="maxContextChars">Max Context Characters</label>
     <input type="number" id="maxContextChars" name="maxContextChars" min="0">
@@ -85,8 +205,10 @@
     <label for="systemPrompt">System Prompt</label>
     <textarea id="systemPrompt" name="systemPrompt"></textarea>
 
-    <button type="submit">Save Settings</button>
-    <button type="button" id="reset-btn">Reset to Defaults</button>
+    <div class="actions">
+      <button type="submit" class="primary">Save Settings</button>
+      <button type="button" id="reset-btn">Reset to Defaults</button>
+    </div>
     <span id="status-msg"></span>
   </form>
   <script src="options.js"></script>

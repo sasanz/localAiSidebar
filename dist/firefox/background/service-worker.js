@@ -25,8 +25,26 @@ const DEFAULT_SETTINGS = {
   baseUrl: "http://127.0.0.1:1234/v1",
   model: "",
   systemPrompt: "You are a helpful AI assistant. Use the provided webpage context to answer the user's questions accurately and concisely.",
-  maxContextChars: 12000
+  maxContextChars: 12000,
+  apiKey: ""
 };
+
+function normalizeBaseUrl(rawUrl) {
+  let u = String(rawUrl || DEFAULT_SETTINGS.baseUrl).trim().replace(/\/+$/, "");
+  const lower = u.toLowerCase();
+  // Open WebUI exposes native endpoints under /api, not /api/v1.
+  if (lower.endsWith("/api/v1")) return u.slice(0, -3);
+  if (lower.endsWith("/api")) return u;
+  if (!lower.endsWith("/v1")) u += "/v1";
+  return u;
+}
+
+function buildAuthHeaders(apiKey, includeContentType = true) {
+  const headers = includeContentType ? { "Content-Type": "application/json" } : {};
+  const key = String(apiKey || "").trim();
+  if (key) headers.Authorization = `Bearer ${key}`;
+  return headers;
+}
 
 function isRestricted(url) {
   if (!url || typeof url !== "string") return true;
@@ -38,21 +56,67 @@ async function getSettings() {
   return { ...DEFAULT_SETTINGS, ...stored };
 }
 
-async function fetchAvailableModels(customBaseUrl) {
+function normalizeModelEntry(entry) {
+  if (entry == null) return null;
+  if (typeof entry === "string") {
+    const id = entry.trim();
+    return id ? { id, name: id } : null;
+  }
+  const id = String(entry.id || entry.model || entry.name || "").trim();
+  if (!id) return null;
+  const name = String(entry.name || id).trim() || id;
+  return { id, name };
+}
+
+// Always use the exact model id (slug) as the value, never the display name.
+function getModelId(entry) {
+  if (entry == null) return "";
+  if (typeof entry === "string") return entry.trim();
+  return String(entry.id || entry.model || entry.name || "").trim();
+}
+
+// Keep strings for simple models, but expose { id, name } when a display name differs.
+// Keep raw model metadata (e.g. Open WebUI workspace knowledge) keyed by model id.
+const modelCatalog = new Map();
+
+function extractKnowledge(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const knowledge =
+    entry.info?.meta?.knowledge || entry.meta?.knowledge || entry.knowledge || null;
+  return Array.isArray(knowledge) && knowledge.length > 0 ? knowledge : null;
+}
+
+async function fetchAvailableModels(customBaseUrl, customApiKey) {
   const settings = await getSettings();
-  let baseUrl = (customBaseUrl || settings.baseUrl || DEFAULT_SETTINGS.baseUrl).replace(/\/+$/, "");
-  if (!baseUrl.endsWith("/v1")) baseUrl += "/v1";
-  const res = await fetch(`${baseUrl}/models`);
+  const baseUrl = normalizeBaseUrl(customBaseUrl || settings.baseUrl);
+  const apiKey = customApiKey !== undefined ? customApiKey : settings.apiKey;
+  const res = await fetch(`${baseUrl}/models`, {
+    headers: buildAuthHeaders(apiKey, false)
+  });
   if (!res.ok) throw new Error(`HTTP ${res.status} from ${baseUrl}/models`);
   const data = await res.json();
-  if (Array.isArray(data?.data)) return data.data.map((m) => m.id).filter(Boolean);
-  if (Array.isArray(data?.models)) return data.models.map((m) => m.name || m.id).filter(Boolean);
-  return [];
+  const list = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.data)
+    ? data.data
+    : Array.isArray(data?.models)
+    ? data.models
+    : [];
+
+  const formatted = [];
+  for (const entry of list) {
+    const model = normalizeModelEntry(entry);
+    if (!model) continue;
+    // Preserve knowledge collections for workspace models; null for normal models.
+    modelCatalog.set(model.id, extractKnowledge(entry));
+    formatted.push(model.name !== model.id ? model : model.id);
+  }
+  return formatted;
 }
 
 extApi?.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "FETCH_MODELS") {
-    fetchAvailableModels(message.baseUrl)
+    fetchAvailableModels(message.baseUrl, message.apiKey)
       .then((models) => sendResponse({ ok: true, models }))
       .catch((err) => sendResponse({ ok: false, error: err.message, models: [] }));
     return true;
@@ -100,12 +164,12 @@ extApi?.runtime.onConnect.addListener((port) => {
 
     try {
       const settings = await getSettings();
-      const baseUrl = (settings.baseUrl || DEFAULT_SETTINGS.baseUrl).replace(/\/+$/, "");
+      const baseUrl = normalizeBaseUrl(settings.baseUrl);
 
-      let model = (msg.modelOverride || settings.model || "").trim();
+      let model = getModelId(msg.modelOverride) || getModelId(settings.model);
       if (!model) {
         const models = await fetchAvailableModels(baseUrl);
-        model = models[0] || "";
+        model = getModelId(models[0]);
       }
       if (!model) {
         port.postMessage({ type: "ERROR", error: "No model loaded in LM Studio / Ollama." });
@@ -121,10 +185,25 @@ extApi?.runtime.onConnect.addListener((port) => {
 
       const fullMessages = [{ role: "system", content: systemContent }, ...(msg.messages || [])];
 
+      // Open WebUI workspace models declare knowledge; forward it as `files`.
+      if (!modelCatalog.has(model) && settings.provider === "openwebui") {
+        try {
+          await fetchAvailableModels(baseUrl);
+        } catch (error) {
+          // Metadata is optional; chat can proceed without knowledge files.
+        }
+      }
+
+      const requestBody = { model, messages: fullMessages, stream: true };
+      const knowledge = modelCatalog.get(model);
+      if (Array.isArray(knowledge) && knowledge.length > 0) {
+        requestBody.files = knowledge;
+      }
+
       const response = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model, messages: fullMessages, stream: true }),
+        headers: buildAuthHeaders(settings.apiKey),
+        body: JSON.stringify(requestBody),
         signal: controller.signal
       });
 
@@ -183,5 +262,14 @@ extApi?.runtime.onConnect.addListener((port) => {
 });
 
 if (typeof module !== "undefined") {
-  module.exports = { isRestricted, fetchAvailableModels, DEFAULT_SETTINGS, initSidePanel };
+  module.exports = {
+    isRestricted,
+    fetchAvailableModels,
+    DEFAULT_SETTINGS,
+    initSidePanel,
+    normalizeBaseUrl,
+    buildAuthHeaders,
+    normalizeModelEntry,
+    getModelId
+  };
 }

@@ -14,6 +14,14 @@ const fileInput = globalThis.document?.getElementById("file-input");
 const attachmentList = globalThis.document?.getElementById("attachment-list");
 const summarizeBtn = globalThis.document?.getElementById("btn-summarize");
 const draftReplyBtn = globalThis.document?.getElementById("btn-draft-reply");
+const providerBadge = globalThis.document?.getElementById("provider-badge");
+
+const PROVIDER_LABELS = {
+  lmstudio: "LM Studio",
+  ollama: "Ollama",
+  openwebui: "Open WebUI",
+  custom: "Custom",
+};
 
 let conversationHistory = [];
 let pendingAttachments = [];
@@ -116,8 +124,54 @@ function setStreamingState(isStreaming) {
 
 function normalizeBaseUrl(rawUrl) {
   let u = String(rawUrl || "http://127.0.0.1:1234/v1").trim().replace(/\/+$/, "");
-  if (!u.endsWith("/v1")) u += "/v1";
+  const lower = u.toLowerCase();
+  // Open WebUI exposes native endpoints under /api, not /api/v1.
+  if (lower.endsWith("/api/v1")) return u.slice(0, -3);
+  if (lower.endsWith("/api")) return u;
+  if (!lower.endsWith("/v1")) u += "/v1";
   return u;
+}
+
+function buildAuthHeaders(apiKey, includeContentType = true) {
+  const headers = includeContentType ? { "Content-Type": "application/json" } : {};
+  const key = String(apiKey || "").trim();
+  if (key) headers.Authorization = `Bearer ${key}`;
+  return headers;
+}
+
+function normalizeModelEntry(entry) {
+  if (entry == null) return null;
+  if (typeof entry === "string") {
+    const id = entry.trim();
+    return id ? { id, name: id } : null;
+  }
+  const id = String(entry.id || entry.model || entry.name || "").trim();
+  if (!id) return null;
+  const name = String(entry.name || id).trim() || id;
+  return { id, name };
+}
+
+function normalizeModelList(list) {
+  return Array.isArray(list) ? list.map(normalizeModelEntry).filter(Boolean) : [];
+}
+
+async function refreshProviderStatus() {
+  const api = globalThis.browser || globalThis.chrome;
+  let provider = "lmstudio";
+  try {
+    const stored = await api?.storage?.local?.get?.({ provider: "lmstudio" });
+    if (stored?.provider) provider = stored.provider;
+  } catch (error) {
+    // Keep the previous/default badge on storage errors.
+  }
+
+  if (providerBadge) {
+    const label = PROVIDER_LABELS[provider] || PROVIDER_LABELS.custom;
+    providerBadge.textContent = label;
+    providerBadge.dataset.provider = provider;
+    providerBadge.title = `Active provider: ${label}`;
+  }
+  return provider;
 }
 
 async function loadModels() {
@@ -127,21 +181,29 @@ async function loadModels() {
     if (api?.runtime?.sendMessage) {
       const res = await api.runtime.sendMessage({ type: "FETCH_MODELS" }).catch(() => null);
       if (Array.isArray(res?.models)) {
-        models = res.models;
+        models = normalizeModelList(res.models);
       } else if (Array.isArray(res?.models?.data)) {
-        models = res.models.data.map((m) => m.id || m);
+        models = normalizeModelList(res.models.data);
       }
     }
 
     // Fallback: query storage + /models directly if service worker was still waking up
     if (models.length === 0 && api?.storage?.local?.get && typeof globalThis.fetch === "function") {
-      const stored = await api.storage.local.get({ baseUrl: "http://127.0.0.1:1234/v1" });
+      const stored = await api.storage.local.get({ baseUrl: "http://127.0.0.1:1234/v1", apiKey: "" });
       const baseUrl = normalizeBaseUrl(stored?.baseUrl);
-      const directRes = await globalThis.fetch(`${baseUrl}/models`);
+      const directRes = await globalThis.fetch(`${baseUrl}/models`, {
+        headers: buildAuthHeaders(stored?.apiKey, false)
+      });
       if (directRes.ok) {
         const data = await directRes.json();
-        if (Array.isArray(data?.data)) models = data.data.map((m) => m.id).filter(Boolean);
-        else if (Array.isArray(data?.models)) models = data.models.map((m) => m.name || m.id).filter(Boolean);
+        const list = Array.isArray(data)
+          ? data
+          : Array.isArray(data?.data)
+          ? data.data
+          : Array.isArray(data?.models)
+          ? data.models
+          : [];
+        models = normalizeModelList(list);
       }
     }
 
@@ -149,12 +211,13 @@ async function loadModels() {
     if (!selectEl) return models;
     while (selectEl.options.length > 1) selectEl.remove(1);
     if (selectEl.options[0]) {
-      selectEl.options[0].textContent = models.length > 0 ? `Auto (${models[0]})` : "Auto Model";
+      selectEl.options[0].textContent = models.length > 0 ? `Auto (${models[0].name})` : "Auto Model";
     }
-    models.forEach((id) => {
+    // Option value must be the exact model id slug so chat requests resolve.
+    models.forEach((m) => {
       const opt = globalThis.document.createElement("option");
-      opt.value = id;
-      opt.textContent = id;
+      opt.value = m.id;
+      opt.textContent = m.name;
       selectEl.appendChild(opt);
     });
     return models;
@@ -482,6 +545,7 @@ refreshPageBtn?.addEventListener("click", () => refreshPageContext());
 });
 
 globalThis.document?.addEventListener("DOMContentLoaded", () => {
+  refreshProviderStatus();
   loadModels();
   refreshPageContext();
 });
@@ -492,18 +556,30 @@ if (typeof module !== "undefined") {
     escapeHtml,
     loadModels,
     normalizeBaseUrl,
+    buildAuthHeaders,
     buildQuickActionPrompt,
     addMessageActions,
+    refreshProviderStatus,
   };
 }
 
-// Reload models automatically when baseUrl changes in storage or after service worker wake-up
+// Refresh models and the provider badge whenever Options saves a new profile.
+(globalThis.browser || globalThis.chrome)?.runtime?.onMessage?.addListener((message) => {
+  if (message?.action !== "SETTINGS_UPDATED") return;
+  refreshProviderStatus();
+  loadModels();
+});
+
+// Reload models automatically when the active provider or its connection details change.
 (globalThis.browser || globalThis.chrome)?.storage?.onChanged?.addListener((changes, area) => {
-  if (area === "local" && changes.baseUrl && typeof loadModels === "function") {
-    loadModels();
-  }
+  if (area !== "local" || !changes) return;
+  const relevantKeys = ["provider", "baseUrl", "apiKey", "providers", "model", "defaultModel"];
+  if (!relevantKeys.some((key) => changes[key])) return;
+  refreshProviderStatus();
+  if (typeof loadModels === "function") loadModels();
 });
 setTimeout(() => {
+  refreshProviderStatus();
   if (modelSelect && modelSelect.options.length <= 1 && typeof loadModels === "function") {
     loadModels();
   }
