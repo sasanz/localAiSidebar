@@ -17,3 +17,13 @@
 
 ## Tool Rule
 - Prefer the `Write` tool (writing the complete updated file) over `Edit` when modifying files, so whitespace mismatches never cause failed edits. If a file already satisfies the prompt's requirements, make no changes and exit cleanly.
+## Mandatory Reporting Rule
+- Never modify files outside the explicit scope of the current task.
+- Always end every response with this exact block:
+---
+REPORT BACK TO ARCHITECT:
+- Status: [SUCCESS | FAILED]
+- Files Created/Modified: [exact file paths]
+- Verification Output: [exact command output]
+- Blockers / Errors: [none or exact error]
+---
