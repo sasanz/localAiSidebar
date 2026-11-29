@@ -360,6 +360,235 @@ function setupEventListeners() {
   }
 }
 
+/* ---------------------------- Prompt templates ---------------------------- */
+
+let currentTemplates = [];
+
+function getTemplateApi() {
+  return globalThis.PromptTemplates || null;
+}
+
+function setTemplateStatus(message, isError) {
+  const statusEl = $("tpl-status");
+  if (!statusEl) return;
+  statusEl.textContent = message || "";
+  statusEl.className = "template-status" + (isError ? " is-error" : "");
+}
+
+function resetTemplateForm() {
+  const editIdEl = $("tpl-edit-id");
+  const nameEl = $("tpl-name");
+  const categoryEl = $("tpl-category");
+  const promptEl = $("tpl-prompt");
+  const autoSendEl = $("tpl-autosend");
+  const cancelBtn = $("tpl-cancel-btn");
+
+  if (editIdEl) editIdEl.value = "";
+  if (nameEl) nameEl.value = "";
+  if (categoryEl) categoryEl.value = "Custom";
+  if (promptEl) promptEl.value = "";
+  if (autoSendEl) autoSendEl.checked = false;
+  if (cancelBtn) cancelBtn.hidden = true;
+}
+
+/**
+ * Renders the full template list. Built-in templates get a read-only badge;
+ * custom templates get Edit/Delete actions. All text is set via textContent.
+ */
+function renderTemplateList(templates) {
+  const listEl = $("custom-templates-list");
+  if (!listEl) return;
+
+  const list = Array.isArray(templates) ? templates : [];
+  currentTemplates = list;
+  listEl.textContent = "";
+
+  if (list.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "template-empty";
+    empty.textContent = "No templates available.";
+    listEl.appendChild(empty);
+    return;
+  }
+
+  list.forEach((template) => {
+    if (!template || !template.id) return;
+
+    const item = document.createElement("div");
+    item.className = "template-item";
+    item.setAttribute("data-template-id", template.id);
+
+    const main = document.createElement("div");
+    main.className = "template-item-main";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "template-item-name";
+    nameEl.textContent = template.name || "Untitled";
+
+    const metaEl = document.createElement("span");
+    metaEl.className = "template-item-meta";
+    metaEl.textContent =
+      (template.category || "Custom") + (template.autoSend ? " \u00b7 Auto-send" : "");
+
+    main.appendChild(nameEl);
+    main.appendChild(metaEl);
+    item.appendChild(main);
+
+    if (template.isCustom) {
+      const actions = document.createElement("div");
+      actions.className = "template-item-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.setAttribute("data-action", "edit");
+      editBtn.setAttribute("data-template-id", template.id);
+      editBtn.textContent = "Edit";
+
+      const deleteBtn = document.createElement("button");
+      deleteBtn.type = "button";
+      deleteBtn.setAttribute("data-action", "delete");
+      deleteBtn.setAttribute("data-template-id", template.id);
+      deleteBtn.textContent = "Delete";
+
+      actions.appendChild(editBtn);
+      actions.appendChild(deleteBtn);
+      item.appendChild(actions);
+    } else {
+      const badge = document.createElement("span");
+      badge.className = "template-badge";
+      badge.textContent = "Built-in";
+      item.appendChild(badge);
+    }
+
+    listEl.appendChild(item);
+  });
+}
+
+async function refreshTemplateList() {
+  const api = getTemplateApi();
+  if (!api) return;
+  try {
+    renderTemplateList(await api.loadTemplates());
+  } catch (error) {
+    setTemplateStatus("Could not load templates.", true);
+  }
+}
+
+function startEditingTemplate(id) {
+  const template = currentTemplates.find((entry) => entry && entry.id === id);
+  if (!template) return;
+
+  const editIdEl = $("tpl-edit-id");
+  const nameEl = $("tpl-name");
+  const categoryEl = $("tpl-category");
+  const promptEl = $("tpl-prompt");
+  const autoSendEl = $("tpl-autosend");
+  const cancelBtn = $("tpl-cancel-btn");
+
+  if (editIdEl) editIdEl.value = template.id;
+  if (nameEl) nameEl.value = template.name || "";
+  if (categoryEl) categoryEl.value = template.category || "Custom";
+  if (promptEl) promptEl.value = template.prompt || "";
+  if (autoSendEl) autoSendEl.checked = Boolean(template.autoSend);
+  if (cancelBtn) cancelBtn.hidden = false;
+
+  setTemplateStatus("");
+  if (nameEl && typeof nameEl.focus === "function") nameEl.focus();
+}
+
+async function handleSaveTemplate(event) {
+  if (event) event.preventDefault();
+
+  const api = getTemplateApi();
+  if (!api) {
+    setTemplateStatus("Template support is unavailable.", true);
+    return;
+  }
+
+  const name = ($("tpl-name")?.value || "").trim();
+  const prompt = ($("tpl-prompt")?.value || "").trim();
+  const category = ($("tpl-category")?.value || "").trim() || "Custom";
+  const editId = ($("tpl-edit-id")?.value || "").trim();
+  const autoSend = Boolean($("tpl-autosend")?.checked);
+
+  if (!name || !prompt) {
+    setTemplateStatus("Template name and prompt are required.", true);
+    return;
+  }
+
+  const template = { name, category, prompt, autoSend };
+  if (editId) template.id = editId;
+
+  try {
+    const updated = await api.saveCustomTemplate(template);
+    renderTemplateList(updated);
+    resetTemplateForm();
+    setTemplateStatus(editId ? "Template updated." : "Template saved.");
+  } catch (error) {
+    setTemplateStatus("Could not save template.", true);
+  }
+}
+
+async function handleDeleteTemplate(id) {
+  const api = getTemplateApi();
+  if (!api || !id) return;
+
+  try {
+    const updated = await api.deleteCustomTemplate(id);
+    renderTemplateList(updated);
+    if (($("tpl-edit-id")?.value || "") === id) resetTemplateForm();
+    setTemplateStatus("Template deleted.");
+  } catch (error) {
+    setTemplateStatus("Could not delete template.", true);
+  }
+}
+
+function setupPromptTemplates() {
+  if (typeof document === "undefined") return;
+
+  const form = $("tpl-form");
+  if (form) form.addEventListener("submit", handleSaveTemplate);
+
+  const saveBtn = $("tpl-save-btn");
+  if (saveBtn) saveBtn.addEventListener("click", handleSaveTemplate);
+
+  const cancelBtn = $("tpl-cancel-btn");
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", () => {
+      resetTemplateForm();
+      setTemplateStatus("");
+    });
+  }
+
+  const listEl = $("custom-templates-list");
+  if (listEl) {
+    listEl.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!target || typeof target.closest !== "function") return;
+      const button = target.closest("button[data-action]");
+      if (!button) return;
+
+      const id = button.getAttribute("data-template-id") || "";
+      const action = button.getAttribute("data-action");
+      if (action === "edit") startEditingTemplate(id);
+      else if (action === "delete") handleDeleteTemplate(id);
+    });
+  }
+}
+
+function watchTemplateStorage() {
+  const api = globalThis.browser || globalThis.chrome;
+  const onChanged = api?.storage?.onChanged;
+  if (!onChanged || typeof onChanged.addListener !== "function") return;
+
+  const key = getTemplateApi()?.STORAGE_KEY || "promptTemplates";
+  onChanged.addListener((changes, areaName) => {
+    if (areaName && areaName !== "local") return;
+    if (!changes || !Object.prototype.hasOwnProperty.call(changes, key)) return;
+    refreshTemplateList();
+  });
+}
+
 // Initialize on DOMContentLoaded
 if (typeof document !== "undefined") {
   document.addEventListener("DOMContentLoaded", async () => {
@@ -367,6 +596,9 @@ if (typeof document !== "undefined") {
     handleProviderChange();
     setupProviderTabs();
     setupEventListeners();
+    setupPromptTemplates();
+    watchTemplateStorage();
+    await refreshTemplateList();
 
     await loadModels(applyProviderProfile(providerProfiles, activeProvider).defaultModel);
 
@@ -391,5 +623,11 @@ if (typeof module !== "undefined") {
     buildProviderProfiles,
     applyProviderProfile,
     normalizeModelEntry,
+    renderTemplateList,
+    refreshTemplateList,
+    startEditingTemplate,
+    handleSaveTemplate,
+    handleDeleteTemplate,
+    resetTemplateForm,
   };
 }
