@@ -7,6 +7,9 @@ const refreshPageBtn = globalThis.document?.getElementById("refresh-page-btn");
 const chatMessages = globalThis.document?.getElementById("chat-messages");
 const welcomeState = globalThis.document?.getElementById("welcome-state");
 const userInput = globalThis.document?.getElementById("user-input");
+const templateSelect = globalThis.document?.getElementById("template-select");
+const saveTemplateBtn = globalThis.document?.getElementById("save-template-btn");
+const deleteTemplateBtn = globalThis.document?.getElementById("delete-template-btn");
 const sendBtn = globalThis.document?.getElementById("send-btn");
 const stopBtn = globalThis.document?.getElementById("stop-btn");
 const attachBtn = globalThis.document?.getElementById("attach-btn");
@@ -719,6 +722,158 @@ function addMessageActions(bubble, rawText) {
   bubble.appendChild(actions);
 }
 
+function normalizeTemplateList(raw) {
+  if (Array.isArray(raw)) return raw.filter((tpl) => tpl && typeof tpl === "object");
+  const nested = raw?.templates || raw?.items;
+  return Array.isArray(nested) ? nested.filter((tpl) => tpl && typeof tpl === "object") : [];
+}
+
+async function getPromptTemplates() {
+  let templates = [];
+  try {
+    templates = normalizeTemplateList(await globalThis.PromptTemplates?.loadTemplates?.());
+  } catch (error) {
+    templates = [];
+  }
+  if (templates.length === 0) {
+    templates = normalizeTemplateList(globalThis.PromptTemplates?.DEFAULT_TEMPLATES || []);
+  }
+  return templates;
+}
+
+async function refreshTemplateSelect(selectedId = "") {
+  if (!templateSelect) return;
+
+  const templates = await getPromptTemplates();
+  const doc = globalThis.document;
+  if (!doc?.createElement) return;
+
+  while (templateSelect.options.length > 0) templateSelect.remove(0);
+
+  const placeholder = doc.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Templates...";
+  templateSelect.appendChild(placeholder);
+
+  const groups = new Map();
+  templates.forEach((tpl) => {
+    if (tpl?.id == null) return;
+    const category = String(tpl.category || "General").trim() || "General";
+    if (!groups.has(category)) groups.set(category, []);
+    groups.get(category).push(tpl);
+  });
+
+  groups.forEach((items, category) => {
+    const optgroup = doc.createElement("optgroup");
+    optgroup.label = category;
+    items.forEach((tpl) => {
+      const opt = doc.createElement("option");
+      opt.value = String(tpl.id);
+      opt.textContent = String(tpl.name || tpl.label || tpl.id);
+      optgroup.appendChild(opt);
+    });
+    if (optgroup.children.length > 0) templateSelect.appendChild(optgroup);
+  });
+
+  const selectedTpl = templates.find((tpl) => String(tpl?.id) === String(selectedId));
+  templateSelect.value = selectedId ? String(selectedId) : "";
+  if (deleteTemplateBtn) deleteTemplateBtn.hidden = !selectedTpl?.isCustom;
+}
+
+templateSelect?.addEventListener("change", async () => {
+  const id = String(templateSelect?.value || "");
+  if (!id) {
+    if (deleteTemplateBtn) deleteTemplateBtn.hidden = true;
+    return;
+  }
+
+  const templates = await getPromptTemplates();
+  const tpl = templates.find((entry) => String(entry?.id) === id);
+  if (!tpl) {
+    if (deleteTemplateBtn) deleteTemplateBtn.hidden = true;
+    return;
+  }
+  if (deleteTemplateBtn) deleteTemplateBtn.hidden = !tpl.isCustom;
+
+  const vars = {
+    selection: (currentPageContext?.selectedText || currentPageContext?.selection || "").trim(),
+    pageTitle: (currentPageContext?.title || "").trim(),
+    pageUrl: (currentPageContext?.url || "").trim(),
+    guidance: (userInput?.value || "").trim(),
+  };
+
+  const rendered = globalThis.PromptTemplates?.renderTemplate?.(tpl.prompt, vars);
+  const text = typeof rendered === "string" ? rendered : "";
+
+  if (tpl.autoSend === true && !activePort) {
+    if (userInput) {
+      userInput.value = "";
+      userInput.style.height = "auto";
+    }
+    if (includePageToggle) includePageToggle.checked = true;
+    if (!currentPageContext) await refreshPageContext();
+    await sendMessage(text);
+    return;
+  }
+
+  if (userInput) {
+    userInput.value = text;
+    userInput.style.height = "auto";
+    userInput.style.height = `${userInput.scrollHeight}px`;
+    userInput.focus();
+  }
+});
+
+saveTemplateBtn?.addEventListener("click", async () => {
+  const promptText = (userInput?.value || "").trim();
+  if (!promptText) {
+    userInput?.focus?.();
+    return;
+  }
+
+  const answer = globalThis.prompt?.("Template name:", "");
+  if (answer == null || !String(answer).trim()) return;
+
+  let updated = null;
+  try {
+    updated = await globalThis.PromptTemplates?.saveCustomTemplate?.({
+      name: String(answer).trim(),
+      category: "Custom",
+      prompt: promptText,
+      autoSend: false,
+    });
+  } catch (error) {
+    console.error("Failed to save custom template:", error);
+    return;
+  }
+
+  const list = normalizeTemplateList(updated);
+  const customs = list.filter((tpl) => tpl?.isCustom);
+  const lastCustom = customs.length > 0 ? customs[customs.length - 1] : null;
+  const newId =
+    lastCustom?.id != null
+      ? String(lastCustom.id)
+      : updated && typeof updated === "object" && updated.id != null
+      ? String(updated.id)
+      : "";
+
+  await refreshTemplateSelect(newId);
+});
+
+deleteTemplateBtn?.addEventListener("click", async () => {
+  const id = String(templateSelect?.value || "");
+  if (!id) return;
+
+  try {
+    await globalThis.PromptTemplates?.deleteCustomTemplate?.(id);
+  } catch (error) {
+    console.error("Failed to delete custom template:", error);
+    return;
+  }
+
+  await refreshTemplateSelect("");
+});
+
 providerSelect?.addEventListener("change", (e) => {
   switchProvider(e.target.value);
 });
@@ -821,6 +976,7 @@ globalThis.document?.addEventListener("DOMContentLoaded", () => {
   refreshProviderStatus();
   loadModels();
   refreshPageContext();
+  refreshTemplateSelect();
 });
 
 if (typeof module !== "undefined") {
@@ -850,6 +1006,7 @@ if (typeof module !== "undefined") {
 // Reload models automatically when the active provider or its connection details change.
 (globalThis.browser || globalThis.chrome)?.storage?.onChanged?.addListener((changes, area) => {
   if (area !== "local" || !changes || suppressStorageReload) return;
+  if (changes.promptTemplates) refreshTemplateSelect();
   const relevantKeys = ["provider", "baseUrl", "apiKey", "providers", "model", "defaultModel", "selectedModel"];
   if (!relevantKeys.some((key) => changes[key])) return;
   refreshProviderStatus();

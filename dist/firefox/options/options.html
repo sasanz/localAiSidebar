@@ -162,6 +162,7 @@
       min-height: 16px;
     }
   </style>
+  <link rel="stylesheet" href="options.css">
 </head>
 <body>
   <form id="settings-form">
@@ -211,6 +212,39 @@
     </div>
     <span id="status-msg"></span>
   </form>
+
+  <section class="card" id="prompt-templates-section">
+    <h2>Prompt Templates</h2>
+    <div class="subtitle">Built-in presets ship with the extension. Add your own for one-click reuse.</div>
+
+    <form id="tpl-form" class="template-form" autocomplete="off">
+      <input type="hidden" id="tpl-edit-id" value="">
+
+      <label for="tpl-name">Template Name</label>
+      <input type="text" id="tpl-name" placeholder="Template name, e.g. HOA Vendor Follow-Up">
+
+      <label for="tpl-category">Category</label>
+      <input type="text" id="tpl-category" placeholder="Category, e.g. HOA" value="Custom">
+
+      <label for="tpl-prompt">Prompt</label>
+      <textarea id="tpl-prompt" rows="4" placeholder="Prompt text using {{selection}}, {{page_title}}, {{page_url}}, {{guidance}}, or {{guidance_block}}"></textarea>
+
+      <label class="checkbox-row" for="tpl-autosend">
+        <input type="checkbox" id="tpl-autosend">
+        <span>Auto-send immediately when selected</span>
+      </label>
+
+      <div class="template-form-actions">
+        <button type="button" id="tpl-save-btn" class="primary">Save Template</button>
+        <button type="button" id="tpl-cancel-btn" hidden>Cancel</button>
+      </div>
+      <span id="tpl-status" class="template-status"></span>
+    </form>
+
+    <div id="custom-templates-list"></div>
+  </section>
+
+  <script src="../sidebar/prompt-templates.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

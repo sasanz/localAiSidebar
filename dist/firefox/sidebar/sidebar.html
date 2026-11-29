@@ -43,6 +43,13 @@
 
   <footer class="composer">
     <div id="attachment-list" class="attachment-list" hidden></div>
+    <div id="template-bar" class="template-bar">
+      <select id="template-select" class="template-select" aria-label="Prompt Templates">
+        <option value="">Templates...</option>
+      </select>
+      <button type="button" id="save-template-btn" class="template-action-btn">+ Save</button>
+      <button type="button" id="delete-template-btn" class="template-action-btn danger" hidden>Delete</button>
+    </div>
     <div id="quick-actions" class="quick-actions">
       <button id="btn-summarize" type="button" class="quick-chip">Summarize</button>
       <button id="btn-draft-reply" type="button" class="quick-chip">Draft Reply</button>
@@ -68,6 +75,7 @@
   <script src="lib/jszip.min.js"></script>
   <script src="lib/pdf.min.js"></script>
   <script src="file-parser.js"></script>
+  <script src="prompt-templates.js"></script>
   <script src="sidebar.js"></script>
 </body>
 </html>
