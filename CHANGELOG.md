@@ -2,7 +2,7 @@
 
 All notable changes to **Local AI Sidebar** are documented in this file.
 
-## [2.0.0] - 2026-11-28
+## [2.1.0] - 2026-11-28
 
 ### Added
 - **Prompt Templates engine** (`sidebar/prompt-templates.js`): a shared ESM/CJS/browser module with five built-in presets — Summarize, HOA Board Reply, Vendor RFP Follow-Up, Code Review, and Rewrite in Plain English — plus per-template auto-send flags and persisted custom templates in `chrome.storage.local` under the `promptTemplates` key.
