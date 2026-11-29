@@ -1,0 +1,7 @@
+Inspect and print the exact contents of the following files without modifying anything:
+1. sidebar/sidebar.html
+2. sidebar/sidebar.js
+3. sidebar/sidebar.css
+4. options/options.html
+
+Do NOT create, edit, or delete any files.
